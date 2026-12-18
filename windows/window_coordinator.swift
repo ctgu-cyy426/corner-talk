@@ -1,0 +1,221 @@
+import AppKit
+import SwiftUI
+
+@MainActor final class TalkPanel: NSPanel {
+    var acceptsKeyboard = false
+    override var canBecomeKey: Bool { acceptsKeyboard }
+    override var canBecomeMain: Bool { false }
+}
+
+struct FloatingIconView: View {
+    var state: AppState
+    var action: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            RoundedRectangle(cornerRadius: 16).fill(state.theme.iconBackground)
+            CornerMark(color: state.theme.iconAccent, size: 34).opacity(0.88)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if state.isGenerating {
+                Circle().fill(state.theme.iconAccent).frame(width: 7, height: 7)
+                    .overlay(Circle().strokeBorder(state.theme.iconBackground, lineWidth: 2)).padding(3)
+            }
+        }
+        .frame(width: 48, height: 48)
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(state.theme.iconAccent.opacity(0.24)))
+        .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovering)
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .ignore).accessibilityLabel("CornerTalk，打开或收起聊天")
+        .accessibilityAddTraits(.isButton).accessibilityAction { action() }
+    }
+}
+
+@MainActor final class IconHostingView: NSHostingView<FloatingIconView> {
+    var locked: () -> Bool = { true }
+    var clicked: (() -> Void)?
+    var moved: (() -> Void)?
+    private var startMouse = NSPoint.zero
+    private var startOrigin = NSPoint.zero
+    private var dragged = false
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+    override func mouseDown(with event: NSEvent) {
+        startMouse = NSEvent.mouseLocation
+        startOrigin = window?.frame.origin ?? .zero
+        dragged = false
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard !locked(), let window else { return }
+        let mouse = NSEvent.mouseLocation
+        let dx = mouse.x - startMouse.x, dy = mouse.y - startMouse.y
+        guard abs(dx) + abs(dy) > 4 || dragged else { return }
+        dragged = true
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? window.screen ?? NSScreen.main
+        guard let screen else { return }
+        let origin = WindowPlacement.clamp(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy),
+                                           size: window.frame.size,
+                                           to: WindowPlacement.iconBounds(screenFrame: screen.frame, visibleFrame: screen.visibleFrame))
+        window.setFrameOrigin(origin)
+    }
+    override func mouseUp(with event: NSEvent) { if dragged { moved?() } else { clicked?() } }
+}
+
+@MainActor final class WindowCoordinator: NSObject {
+    private static let chatSize = NSSize(width: 460, height: 640)
+    let state: AppState
+    let icon: TalkPanel
+    let chat: TalkPanel
+    private var settings: NSWindow?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+
+    init(state: AppState) {
+        self.state = state
+        icon = TalkPanel(contentRect: NSRect(x: 0, y: 0, width: 48, height: 48),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        chat = TalkPanel(contentRect: NSRect(origin: .zero, size: WindowCoordinator.chatSize),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init()
+        for panel in [icon, chat] {
+            panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
+            panel.level = .floating; panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary]
+            panel.isReleasedWhenClosed = false
+        }
+        chat.acceptsKeyboard = true
+        let hosting = IconHostingView(rootView: FloatingIconView(state: state) { [weak self] in self?.toggle() })
+        hosting.locked = { [weak state] in state?.iconLocked ?? true }
+        hosting.clicked = { [weak self] in self?.toggle() }
+        hosting.moved = { [weak self] in self?.savePosition(); self?.positionChat() }
+        icon.contentView = hosting
+        chat.contentView = NSHostingView(rootView: ChatView(state: state))
+        state.onHide = { [weak self] in self?.hide() }
+        state.onOpenSettings = { [weak self] in self?.openSettings() }
+        state.onResetIconPosition = { [weak self] in self?.resetIconPosition() }
+        state.onThemeChange = { [weak self] in self?.applyThemeAppearance() }
+        applyThemeAppearance()
+        restorePosition()
+        icon.orderFrontRegardless()
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hideIfOutside() }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            let isKey = event.type == .keyDown
+            let isEscape = isKey && event.keyCode == 53
+            let number = event.windowNumber
+            let discard = MainActor.assumeIsolated {
+                guard let self else { return false }
+                if isEscape && number == self.chat.windowNumber {
+                    if (self.chat.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+                    self.hide(); return true
+                }
+                if !isKey && number != self.chat.windowNumber && number != self.icon.windowNumber
+                    && NSApp.modalWindow == nil && self.chat.sheets.isEmpty { self.hide() }
+                return false
+            }
+            return discard ? nil : event
+        }
+        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.restorePosition(); self?.positionChat() }
+            }
+        observeSidebar()
+    }
+
+    func toggle() { if chat.isVisible { hide() } else { show() } }
+    func show() {
+        positionChat()
+        NSApp.activate(ignoringOtherApps: true)
+        chat.makeKeyAndOrderFront(nil)
+        state.focusRequest += 1
+    }
+    func hide() {
+        guard chat.isVisible, NSApp.modalWindow == nil, chat.sheets.isEmpty else { return }
+        chat.orderOut(nil)
+        Task { await state.flushDraft() }
+    }
+    private func hideIfOutside() {
+        let point = NSEvent.mouseLocation
+        if !chat.frame.contains(point) && !icon.frame.contains(point) { hide() }
+    }
+
+    func openSettings() {
+        if settings == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 580),
+                                  styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = "CornerTalk · 设置"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: SettingsView(state: state))
+            window.center()
+            settings = window
+        }
+        applyThemeAppearance()
+        hide()
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
+    }
+
+    private func applyThemeAppearance() {
+        for window in [icon, chat, settings].compactMap({ $0 }) {
+            window.appearance = state.theme.appearance
+            // SwiftUI 不再设置外观偏好；宿主只继承窗口，避免深色残留。
+            window.contentView?.appearance = nil
+            window.contentView?.needsDisplay = true
+        }
+    }
+
+    func positionChat() {
+        guard let screen = icon.screen ?? NSScreen.main else { return }
+        let frame = screen.visibleFrame
+        let width = min(state.sidebarVisible && frame.width >= 640 ? 640.0 : Self.chatSize.width, frame.width)
+        let height = min(Self.chatSize.height, max(200, frame.height - 72))
+        let size = NSSize(width: width, height: height)
+        let desired = NSPoint(x: icon.frame.maxX - width, y: icon.frame.maxY + 12)
+        let origin = WindowPlacement.clamp(desired, size: size, to: frame)
+        chat.setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+
+    func restorePosition() {
+        let saved = UserDefaults.standard.string(forKey: "screenID")
+        guard let screen = NSScreen.screens.first(where: { screenID($0) == saved }) ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let defaults = UserDefaults.standard
+        // 新键采用物理屏幕坐标；旧版基于可用区域的偏移不再恢复。
+        let right = defaults.object(forKey: "iconRightFromScreen") as? Double ?? WindowPlacement.defaultIconInset
+        let bottom = defaults.object(forKey: "iconBottomFromScreen") as? Double ?? WindowPlacement.defaultIconInset
+        let bounds = WindowPlacement.iconBounds(screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
+        icon.setFrameOrigin(WindowPlacement.iconOrigin(right: right, bottom: bottom, size: icon.frame.size, frame: bounds))
+    }
+    func savePosition() {
+        guard let screen = icon.screen else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(screenID(screen), forKey: "screenID")
+        defaults.set(screen.frame.maxX - icon.frame.maxX, forKey: "iconRightFromScreen")
+        defaults.set(icon.frame.minY - screen.frame.minY, forKey: "iconBottomFromScreen")
+    }
+    private func resetIconPosition() {
+        let defaults = UserDefaults.standard
+        defaults.set(WindowPlacement.defaultIconInset, forKey: "iconRightFromScreen")
+        defaults.set(WindowPlacement.defaultIconInset, forKey: "iconBottomFromScreen")
+        if let screen = icon.screen ?? NSScreen.main { defaults.set(screenID(screen), forKey: "screenID") }
+        restorePosition()
+        positionChat()
+    }
+
+    private func screenID(_ screen: NSScreen) -> String {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue ?? screen.localizedName
+    }
+    private func observeSidebar() {
+        withObservationTracking { _ = state.sidebarVisible } onChange: { [weak self] in
+            Task { @MainActor in self?.positionChat(); self?.observeSidebar() }
+        }
+    }
+    func cleanup() {
+        state.onThemeChange = nil
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    }
+}
