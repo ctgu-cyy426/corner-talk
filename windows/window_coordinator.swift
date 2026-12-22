@@ -62,6 +62,128 @@ struct FloatingIconView: View {
     override func mouseUp(with event: NSEvent) { if dragged { moved?() } else { clicked?() } }
 }
 
+/// 透明圆角无边框窗口的 8 方向缩放覆盖层：四条直边与四个圆角弧带均支持拖拽，对角可同时改变宽高。
+@MainActor final class ChatResizeOverlayView: NSView {
+    private var trackingArea: NSTrackingArea?
+    private var hoveredEdges: ResizeEdges = []
+    private var isDragging = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let window, window.sheets.isEmpty, NSApp.modalWindow == nil else { return nil }
+        let local = convert(point, from: superview)
+        return WindowPlacement.resizeEdges(at: local, in: bounds.size).isEmpty ? nil : self
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHoverCursor(at: event.locationInWindow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard !isDragging, let window, window.sheets.isEmpty, NSApp.modalWindow == nil else {
+            super.cursorUpdate(with: event)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        let edges = WindowPlacement.resizeEdges(at: local, in: bounds.size)
+        if !edges.isEmpty {
+            hoveredEdges = edges
+            Self.cursor(for: edges).set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard !isDragging, !hoveredEdges.isEmpty else { return }
+        hoveredEdges = []
+        NSCursor.arrow.set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window, window.sheets.isEmpty, NSApp.modalWindow == nil else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        let edges = WindowPlacement.resizeEdges(at: local, in: bounds.size)
+        guard !edges.isEmpty else { return }
+        let startMouse = NSEvent.mouseLocation
+        let startFrame = window.frame
+        let minSize = window.minSize
+        let maxSize = window.maxSize
+        let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(origin: .zero, size: maxSize)
+        isDragging = true
+        Self.cursor(for: edges).push()
+        defer {
+            isDragging = false
+            NSCursor.pop()
+            updateHoverCursor(at: window.mouseLocationOutsideOfEventStream)
+        }
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { next, stop in
+            guard let next else { stop.pointee = true; return }
+            if next.type == .leftMouseUp {
+                stop.pointee = true
+                return
+            }
+            let mouse = NSEvent.mouseLocation
+            let delta = NSPoint(x: mouse.x - startMouse.x, y: mouse.y - startMouse.y)
+            let frame = WindowPlacement.resizedChatFrame(
+                from: startFrame, delta: delta, edges: edges,
+                minSize: minSize, maxSize: maxSize, visibleFrame: visibleFrame
+            )
+            if frame != window.frame {
+                window.setFrame(frame, display: true)
+            }
+        }
+    }
+
+    private func updateHoverCursor(at windowPoint: NSPoint) {
+        guard !isDragging, let window, window.sheets.isEmpty, NSApp.modalWindow == nil else { return }
+        let local = convert(windowPoint, from: nil)
+        let edges = WindowPlacement.resizeEdges(at: local, in: bounds.size)
+        if !edges.isEmpty {
+            hoveredEdges = edges
+            Self.cursor(for: edges).set()
+        } else if !hoveredEdges.isEmpty {
+            hoveredEdges = []
+            NSCursor.arrow.set()
+        }
+    }
+
+    private static func cursor(for edges: ResizeEdges) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            let position: NSCursor.FrameResizePosition
+            switch (edges.contains(.left), edges.contains(.right), edges.contains(.top), edges.contains(.bottom)) {
+            case (true, _, true, _): position = .topLeft
+            case (_, true, true, _): position = .topRight
+            case (true, _, _, true): position = .bottomLeft
+            case (_, true, _, true): position = .bottomRight
+            case (true, _, _, _): position = .left
+            case (_, true, _, _): position = .right
+            case (_, _, true, _): position = .top
+            default: position = .bottom
+            }
+            return .frameResize(position: position, directions: .all)
+        }
+        let horizontal = edges.contains(.left) || edges.contains(.right)
+        let vertical = edges.contains(.top) || edges.contains(.bottom)
+        if horizontal && vertical { return .crosshair }
+        return horizontal ? .resizeLeftRight : .resizeUpDown
+    }
+}
+
 @MainActor final class WindowCoordinator: NSObject, NSWindowDelegate {
     let state: AppState
     let icon: TalkPanel
@@ -82,7 +204,7 @@ struct FloatingIconView: View {
         icon = TalkPanel(contentRect: NSRect(x: 0, y: 0, width: 48, height: 48),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         chat = TalkPanel(contentRect: NSRect(origin: .zero, size: baseChatSize),
-                         styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         for panel in [icon, chat] {
             panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
@@ -91,13 +213,22 @@ struct FloatingIconView: View {
             panel.isReleasedWhenClosed = false
         }
         chat.acceptsKeyboard = true
+        chat.acceptsMouseMovedEvents = true
         chat.delegate = self
         let hosting = IconHostingView(rootView: FloatingIconView(state: state) { [weak self] in self?.toggle() })
         hosting.locked = { [weak state] in state?.iconLocked ?? true }
         hosting.clicked = { [weak self] in self?.toggle() }
         hosting.moved = { [weak self] in self?.savePosition(); self?.positionChat() }
         icon.contentView = hosting
-        chat.contentView = NSHostingView(rootView: ChatView(state: state))
+        let chatContainer = NSView(frame: NSRect(origin: .zero, size: baseChatSize))
+        let chatHosting = NSHostingView(rootView: ChatView(state: state))
+        chatHosting.frame = chatContainer.bounds
+        chatHosting.autoresizingMask = [.width, .height]
+        let resizeOverlay = ChatResizeOverlayView(frame: chatContainer.bounds)
+        resizeOverlay.autoresizingMask = [.width, .height]
+        chatContainer.addSubview(chatHosting)
+        chatContainer.addSubview(resizeOverlay)
+        chat.contentView = chatContainer
         state.onHide = { [weak self] in self?.hide() }
         state.onOpenSettings = { [weak self] in self?.openSettings() }
         state.onResetIconPosition = { [weak self] in self?.resetIconPosition() }

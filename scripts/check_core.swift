@@ -165,6 +165,32 @@ struct CoreChecks {
         let expandedFrame = WindowPlacement.chatFrame(iconFrame: NSRect(x: -60, y: -188, width: 48, height: 48),
             visibleFrame: visible, baseSize: NSSize(width: 500, height: 680), sidebarVisible: true)
         try require(expandedFrame.width == 680 && expandedFrame.height == 680, "聊天窗口基础尺寸与侧栏增宽计算")
+        let panelSize = NSSize(width: 460, height: 640)
+        try require(WindowPlacement.resizeEdges(at: NSPoint(x: 8, y: 632), in: panelSize) == [.left, .top]
+                    && WindowPlacement.resizeEdges(at: NSPoint(x: 452, y: 632), in: panelSize) == [.right, .top]
+                    && WindowPlacement.resizeEdges(at: NSPoint(x: 8, y: 8), in: panelSize) == [.left, .bottom]
+                    && WindowPlacement.resizeEdges(at: NSPoint(x: 452, y: 8), in: panelSize) == [.right, .bottom],
+                    "四个圆角弧带命中对角缩放热区")
+        try require(WindowPlacement.resizeEdges(at: NSPoint(x: 200, y: 637), in: panelSize) == [.top]
+                    && WindowPlacement.resizeEdges(at: NSPoint(x: 3, y: 300), in: panelSize) == [.left]
+                    && WindowPlacement.resizeEdges(at: NSPoint(x: 442, y: 624), in: panelSize).isEmpty,
+                    "直边命中单向缩放且不遮挡右上按钮")
+        let startChat = NSRect(x: 600, y: 120, width: 460, height: 640)
+        let diagResized = WindowPlacement.resizedChatFrame(
+            from: startChat, delta: NSPoint(x: -80, y: 60), edges: [.left, .top],
+            minSize: WindowPlacement.minBaseChatSize, maxSize: NSSize(width: 1200, height: 900),
+            visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        try require(diagResized == NSRect(x: 520, y: 120, width: 540, height: 700), "左上角拖动同时改变宽高并锚定右下角")
+        let clampedResized = WindowPlacement.resizedChatFrame(
+            from: startChat, delta: NSPoint(x: 300, y: 400), edges: [.left, .top],
+            minSize: WindowPlacement.minBaseChatSize, maxSize: NSSize(width: 1200, height: 900),
+            visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        try require(clampedResized.width == WindowPlacement.minBaseChatSize.width
+                    && clampedResized.maxX == startChat.maxX
+                    && clampedResized.maxY == 875,
+                    "对角缩放独立钳制最小尺寸与屏幕顶边")
         let start = Date(timeIntervalSince1970: 0)
         let clock = StreamClock(started: start)
         do { try await clock.check(StreamTimeouts(), at: start.addingTimeInterval(31)); throw CheckFailure(title: "首字节超时") }
