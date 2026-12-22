@@ -47,6 +47,7 @@ struct CompletionChunk: Decodable {
         struct Delta: Decodable {
             var content: String?
             var reasoning_content: String?
+            var reasoning: String?
         }
         var delta: Delta?
         var finish_reason: String?
@@ -63,7 +64,9 @@ struct CompletionChunk: Decodable {
         var events: [ChatEvent] = []
         if let choice = chunk.choices?.first {
             if let text = choice.delta?.content, !text.isEmpty { events.append(.text(text)) }
-            if let reasoning = choice.delta?.reasoning_content, !reasoning.isEmpty { events.append(.reasoning(reasoning)) }
+            if let reasoning = choice.delta?.reasoning_content ?? choice.delta?.reasoning, !reasoning.isEmpty {
+                events.append(.reasoning(reasoning))
+            }
             if let finish = choice.finish_reason { events.append(.finish(finish)) }
         }
         if let tokens = chunk.usage?.total_tokens { events.append(.usage(tokens)) }

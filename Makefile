@@ -10,7 +10,7 @@ test:
 
 # Command Line Tools 下无需 XCTest 的核心协议检查。
 check: build
-	swiftc -swift-version 6 -parse-as-library -I .build/debug/Modules -Xcc -fmodule-map-file=.build/checkouts/GRDB.swift/Sources/GRDBSQLite/module.modulemap core/models/records.swift core/network/*.swift core/storage/chat_store.swift windows/window_placement.swift design/talk_theme.swift scripts/check_core.swift .build/debug/GRDB.build/*.o -lsqlite3 -o .build/core-checks
+	swiftc -swift-version 6 -parse-as-library -I .build/debug/Modules -Xcc -fmodule-map-file=.build/checkouts/GRDB.swift/Sources/GRDBSQLite/module.modulemap core/models/records.swift core/network/*.swift core/storage/*.swift windows/window_placement.swift design/talk_theme.swift scripts/check_core.swift .build/debug/GRDB.build/*.o -lsqlite3 -o .build/core-checks
 	.build/core-checks
 
 # 从原图生成标准尺寸及 Retina 尺寸的 macOS 图标。

@@ -36,7 +36,17 @@ struct CornerTalkApp {
         hotKey.onPress = { [weak self] in self?.windows?.toggle() }
         state.onShortcutChange = { [weak self] in self?.registerShortcut() }
         registerShortcut()
+        NSApp.servicesProvider = self
         Task { await state.load() }
+    }
+
+    @objc func sendSelectionToCornerTalk(_ pboard: NSPasteboard, userData: String?,
+                                         error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        let text = pboard.string(forType: .string)
+            ?? (pboard.readObjects(forClasses: [NSString.self])?.first as? String)
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        state.receiveServiceText(text)
+        windows?.show()
     }
 
     private func registerShortcut() {

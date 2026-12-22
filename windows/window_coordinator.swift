@@ -62,8 +62,7 @@ struct FloatingIconView: View {
     override func mouseUp(with event: NSEvent) { if dragged { moved?() } else { clicked?() } }
 }
 
-@MainActor final class WindowCoordinator: NSObject {
-    private static let chatSize = NSSize(width: 460, height: 640)
+@MainActor final class WindowCoordinator: NSObject, NSWindowDelegate {
     let state: AppState
     let icon: TalkPanel
     let chat: TalkPanel
@@ -71,13 +70,19 @@ struct FloatingIconView: View {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private var baseChatSize: NSSize
+    private var adjustingFrame = false
 
     init(state: AppState) {
         self.state = state
+        let defaults = UserDefaults.standard
+        let savedW = defaults.object(forKey: "chatBaseWidth") as? Double ?? WindowPlacement.defaultChatSize.width
+        let savedH = defaults.object(forKey: "chatBaseHeight") as? Double ?? WindowPlacement.defaultChatSize.height
+        self.baseChatSize = WindowPlacement.sanitizedChatSize(NSSize(width: savedW, height: savedH))
         icon = TalkPanel(contentRect: NSRect(x: 0, y: 0, width: 48, height: 48),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        chat = TalkPanel(contentRect: NSRect(origin: .zero, size: WindowCoordinator.chatSize),
-                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        chat = TalkPanel(contentRect: NSRect(origin: .zero, size: baseChatSize),
+                         styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         super.init()
         for panel in [icon, chat] {
             panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
@@ -86,6 +91,7 @@ struct FloatingIconView: View {
             panel.isReleasedWhenClosed = false
         }
         chat.acceptsKeyboard = true
+        chat.delegate = self
         let hosting = IconHostingView(rootView: FloatingIconView(state: state) { [weak self] in self?.toggle() })
         hosting.locked = { [weak state] in state?.iconLocked ?? true }
         hosting.clicked = { [weak self] in self?.toggle() }
@@ -106,13 +112,33 @@ struct FloatingIconView: View {
             let isKey = event.type == .keyDown
             let isEscape = isKey && event.keyCode == 53
             let number = event.windowNumber
+            let modifiers = isKey ? event.modifierFlags.intersection(.deviceIndependentFlagsMask) : []
+            let keyChar = isKey ? event.charactersIgnoringModifiers?.lowercased() : nil
             let discard = MainActor.assumeIsolated {
                 guard let self else { return false }
-                if isEscape && number == self.chat.windowNumber {
-                    if (self.chat.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
-                    self.hide(); return true
+                if isKey && number == self.chat.windowNumber && NSApp.modalWindow == nil && self.chat.sheets.isEmpty {
+                    if isEscape {
+                        if (self.chat.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+                        if self.state.slashMenuOpen { self.state.slashMenuOpen = false; return true }
+                        self.hide(); return true
+                    }
+                    if modifiers == .command, let keyChar {
+                        switch keyChar {
+                        case "n": Task { await self.state.newConversation() }; return true
+                        case "\\": self.state.sidebarVisible.toggle(); return true
+                        case "f":
+                            self.state.sidebarVisible = true
+                            self.state.searchFocusRequest += 1
+                            return true
+                        case "m": self.state.modelMenuRequest += 1; return true
+                        case "k": Task { await self.state.insertContextDivider() }; return true
+                        default: break
+                        }
+                    } else if modifiers == [.command, .shift], keyChar == "p" {
+                        self.state.isPinned.toggle(); return true
+                    }
                 }
-                if !isKey && number != self.chat.windowNumber && number != self.icon.windowNumber
+                if !isKey && !self.state.isPinned && number != self.chat.windowNumber && number != self.icon.windowNumber
                     && NSApp.modalWindow == nil && self.chat.sheets.isEmpty { self.hide() }
                 return false
             }
@@ -138,13 +164,25 @@ struct FloatingIconView: View {
         Task { await state.flushDraft() }
     }
     private func hideIfOutside() {
+        guard !state.isPinned else { return }
         let point = NSEvent.mouseLocation
         if !chat.frame.contains(point) && !icon.frame.contains(point) { hide() }
     }
 
+    func windowDidResize(_ notification: Notification) {
+        guard !adjustingFrame, chat.isVisible else { return }
+        let current = chat.frame.size
+        let includesSidebar = state.sidebarVisible && current.width > 500
+        let rawBaseW = includesSidebar ? current.width - WindowPlacement.sidebarWidth : current.width
+        baseChatSize = WindowPlacement.sanitizedChatSize(NSSize(width: rawBaseW, height: current.height))
+        let defaults = UserDefaults.standard
+        defaults.set(baseChatSize.width, forKey: "chatBaseWidth")
+        defaults.set(baseChatSize.height, forKey: "chatBaseHeight")
+    }
+
     func openSettings() {
         if settings == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 580),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 600),
                                   styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "CornerTalk · 设置"
             window.isReleasedWhenClosed = false
@@ -170,12 +208,16 @@ struct FloatingIconView: View {
     func positionChat() {
         guard let screen = icon.screen ?? NSScreen.main else { return }
         let frame = screen.visibleFrame
-        let width = min(state.sidebarVisible && frame.width >= 640 ? 640.0 : Self.chatSize.width, frame.width)
-        let height = min(Self.chatSize.height, max(200, frame.height - 72))
-        let size = NSSize(width: width, height: height)
-        let desired = NSPoint(x: icon.frame.maxX - width, y: icon.frame.maxY + 12)
-        let origin = WindowPlacement.clamp(desired, size: size, to: frame)
-        chat.setFrame(NSRect(origin: origin, size: size), display: true)
+        let target = WindowPlacement.chatFrame(iconFrame: icon.frame, visibleFrame: frame,
+                                               baseSize: baseChatSize, sidebarVisible: state.sidebarVisible)
+        let minWidth = state.sidebarVisible && frame.width >= WindowPlacement.minBaseChatSize.width + WindowPlacement.sidebarWidth
+            ? WindowPlacement.minBaseChatSize.width + WindowPlacement.sidebarWidth
+            : WindowPlacement.minBaseChatSize.width
+        adjustingFrame = true
+        defer { adjustingFrame = false }
+        chat.minSize = NSSize(width: min(minWidth, frame.width), height: min(WindowPlacement.minBaseChatSize.height, frame.height))
+        chat.maxSize = frame.size
+        chat.setFrame(target, display: true)
     }
 
     func restorePosition() {

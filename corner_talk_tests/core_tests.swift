@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import GRDB
 @testable import CornerTalk
 
 @Suite("核心协议与本地存储")
@@ -30,17 +31,19 @@ struct CoreTests {
         #expect(throws: ChatError.self) { try CompletionChunk.events(from: "{\"error\":{}}") }
     }
 
-    @Test("HTTPS 地址保留方舟路径并拒绝敏感 URL")
+    @Test("HTTPS 地址保留方舟路径、放行本机 HTTP 并拒绝敏感 URL")
     func endpoints() throws {
         #expect(try ChatClient.endpoint("https://ark.cn-beijing.volces.com/api/v3/").absoluteString
                 == "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
         #expect(try ChatClient.endpoint("https://api.deepseek.com").path == "/chat/completions")
+        #expect(try ChatClient.endpoint("http://localhost:11434/v1").absoluteString == "http://localhost:11434/v1/chat/completions")
+        #expect(try ChatClient.endpoint("http://127.0.0.1:1234/v1").absoluteString == "http://127.0.0.1:1234/v1/chat/completions")
         for url in ["http://example.com", "https://user:secret@example.com", "https://example.com?key=x", "https://example.com/#fragment"] {
             #expect(throws: ChatError.self) { try ChatClient.endpoint(url) }
         }
     }
 
-    @Test("只发送支持的字段，显式关闭思考")
+    @Test("只发送支持的字段，思考开关、本机免密钥与多模态编码")
     func requestBody() throws {
         let provider = ProviderRecord(id: "doubao", kind: .doubao, name: "豆包", baseURL: "https://example.com/api/v3")
         let model = ModelRecord(providerID: provider.id, name: "测试", modelID: "user-model")
@@ -49,6 +52,22 @@ struct CoreTests {
         #expect(body["stream_options"] == nil)
         #expect((body["thinking"] as? [String: String])?["type"] == "disabled")
         #expect(body["model"] as? String == "user-model")
+        let enabledReq = try ChatClient.request(provider: provider, model: model, key: "unit-test-placeholder", messages: [], thinkingEnabled: true)
+        let enabledBody = try #require(JSONSerialization.jsonObject(with: #require(enabledReq.httpBody)) as? [String: Any])
+        #expect((enabledBody["thinking"] as? [String: String])?["type"] == "enabled")
+        let local = ProviderRecord(id: "ollama", kind: .custom, name: "Ollama", baseURL: "http://localhost:11434/v1")
+        let localModel = ModelRecord(providerID: "ollama", name: "Local", modelID: "llama3", supportsThinking: false, supportsVision: true)
+        let attachment = MessageAttachment(id: "1", filename: "1.jpg", mimeType: "image/jpeg", width: 10, height: 10)
+        let visionMessages = try ContextBuilder.build(messages: [], input: "看图", attachments: [attachment],
+                                                      dataURIResolver: { _ in "data:image/jpeg;base64,AA==" })
+        let localReq = try ChatClient.request(provider: local, model: localModel, key: nil, messages: visionMessages)
+        #expect(localReq.value(forHTTPHeaderField: "Authorization") == nil)
+        let localBody = try #require(JSONSerialization.jsonObject(with: #require(localReq.httpBody)) as? [String: Any])
+        #expect(localBody["thinking"] == nil)
+        let msgs = try #require(localBody["messages"] as? [[String: Any]])
+        let parts = try #require(msgs.last?["content"] as? [[String: Any]])
+        #expect(parts.count == 2)
+        #expect(parts[1]["type"] as? String == "image_url")
     }
 
     @Test("错误状态不自动重试")
@@ -71,12 +90,20 @@ struct CoreTests {
         }
         let context = try ContextBuilder.build(messages: history, input: "当前")
         #expect(context.count == 42)
-        #expect(context[1].content == "问4")
-        #expect(context.last?.content == "当前")
-        #expect(!context.contains { $0.content == "答24" })
+        #expect(context[1].textContent == "问4")
+        #expect(context.last?.textContent == "当前")
+        #expect(!context.contains { $0.textContent == "答24" })
         let small = try ContextBuilder.build(messages: history, input: "当前", maxCharacters: ContextBuilder.system.count + 10)
-        #expect(small.reduce(0) { $0 + $1.content.count } <= ContextBuilder.system.count + 10)
+        #expect(small.reduce(0) { $0 + $1.content.characterCount } <= ContextBuilder.system.count + 10)
         #expect((small.count - 2).isMultiple(of: 2))
+        var withDivider = history
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "d", role: .divider, providerID: "p", modelID: "m", actualModel: "model"))
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "n", role: .user, content: "新问", providerID: "p", modelID: "m", actualModel: "model"))
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "n", role: .assistant, content: "新答", status: .complete, providerID: "p", modelID: "m", actualModel: "model"))
+        let divided = try ContextBuilder.build(messages: withDivider, input: "继续")
+        #expect(divided.count == 4)
+        #expect(divided[1].textContent == "新问")
+        #expect(ContextBuilder.inspect(messages: withDivider, draft: "继续").turns == 1)
         #expect(throws: ChatError.self) {
             try ContextBuilder.build(messages: [], input: String(repeating: "字", count: 24_001))
         }
@@ -90,9 +117,10 @@ struct CoreTests {
         let initial = try await store.snapshot()
         #expect(initial.providers.count == 2)
         #expect(initial.models.count == 2)
-        let conversation = ConversationRecord(modelID: "deepseek-flash")
+        #expect(initial.prompts.count == 4)
+        var conversation = ConversationRecord(modelID: "deepseek-flash")
         let user = MessageRecord(conversationID: conversation.id, turnID: "turn", role: .user,
-            content: "你好", providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
+            content: "你好 Swift 并发", providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
         var answer = MessageRecord(conversationID: conversation.id, turnID: "turn", role: .assistant,
             content: "部分回答", status: .generating, providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
         try await store.beginTurn(conversation: conversation, user: user, assistant: answer)
@@ -105,12 +133,53 @@ struct CoreTests {
         answer.content = "重试成功"
         try await reopened.beginTurn(conversation: conversation, user: nil, assistant: answer)
         #expect(try await reopened.messages(for: conversation.id).count == 2)
+        #expect(try await reopened.searchConversations(query: "Swift").first?.conversationID == conversation.id)
+        #expect(try await reopened.searchConversations(query: "重试").first?.conversationID == conversation.id)
+        conversation.isPinned = true
+        try await reopened.saveConversation(conversation)
+        let newer = ConversationRecord(title: "较新", modelID: "deepseek-flash", updatedAt: Date().addingTimeInterval(60))
+        try await reopened.saveConversation(newer)
+        #expect(try await reopened.snapshot().conversations.first?.id == conversation.id)
         var model = try #require(initial.models.first { $0.id == "deepseek-flash" })
         model.enabled = false; model.isDefault = false
         try await reopened.saveModel(model)
         #expect(try await reopened.messages(for: conversation.id).last?.content == "重试成功")
-        try await reopened.deleteConversation(conversation.id)
+        _ = try await reopened.deleteConversation(conversation.id)
         #expect(try await reopened.messages(for: conversation.id).isEmpty)
+    }
+
+    @Test("v1 旧库升级至 v2_enhancements 保留历史数据并回填全文索引")
+    func legacyV1Migration() async throws {
+        let legacyPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/legacy-\(UUID()).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: legacyPath) }
+        do {
+            let dbQueue = try DatabaseQueue(path: legacyPath)
+            var v1 = DatabaseMigrator()
+            v1.registerMigration("initial_schema") { db in
+                try db.execute(sql: """
+                    CREATE TABLE providers (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT NOT NULL, enabled BOOLEAN NOT NULL);
+                    CREATE TABLE models (id TEXT PRIMARY KEY, providerID TEXT NOT NULL REFERENCES providers(id) ON DELETE RESTRICT, name TEXT NOT NULL, modelID TEXT NOT NULL, enabled BOOLEAN NOT NULL, isDefault BOOLEAN NOT NULL, supportsThinking BOOLEAN NOT NULL);
+                    CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, modelID TEXT NOT NULL REFERENCES models(id) ON DELETE RESTRICT, draft TEXT NOT NULL, createdAt DATETIME NOT NULL, updatedAt DATETIME NOT NULL);
+                    CREATE TABLE messages (id TEXT PRIMARY KEY, conversationID TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, turnID TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL, status TEXT NOT NULL, providerID TEXT NOT NULL REFERENCES providers(id) ON DELETE RESTRICT, modelID TEXT NOT NULL REFERENCES models(id) ON DELETE RESTRICT, actualModel TEXT NOT NULL, createdAt DATETIME NOT NULL, error TEXT, finishReason TEXT, totalTokens INTEGER);
+                    INSERT INTO providers VALUES ('deepseek', 'deepSeek', 'DeepSeek', 'https://api.deepseek.com', 1);
+                    INSERT INTO models VALUES ('deepseek-flash', 'deepseek', 'DeepSeek Flash', 'deepseek-flash', 1, 1, 1);
+                    INSERT INTO conversations VALUES ('legacy-conv', '旧版本对话', 'deepseek-flash', '旧草稿', '2025-01-01 00:00:00', '2025-01-01 00:00:00');
+                    INSERT INTO messages VALUES ('m1', 'legacy-conv', 't1', 'user', '历史迁移关键词测试', '', 'complete', 'deepseek', 'deepseek-flash', 'deepseek-flash', '2025-01-01 00:00:00', NULL, NULL, NULL);
+                    """)
+            }
+            try v1.migrate(dbQueue)
+        }
+        let upgraded = try ChatStore(path: legacyPath)
+        let snap = try await upgraded.snapshot()
+        #expect(snap.conversations.first?.id == "legacy-conv")
+        #expect(snap.conversations.first?.isPinned == false)
+        #expect(snap.conversations.first?.thinkingEnabled == false)
+        #expect(snap.models.first?.supportsVision == false)
+        #expect(snap.prompts.count == 4)
+        let msgs = try await upgraded.messages(for: "legacy-conv")
+        #expect(msgs.first?.attachments.isEmpty == true)
+        #expect(try await upgraded.searchConversations(query: "迁移关键词").first?.conversationID == "legacy-conv")
     }
 
     @Test("首字节、流空闲与总时长分别限制")

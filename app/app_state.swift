@@ -1,21 +1,30 @@
 import AppKit
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class AppState {
     var conversations: [ConversationRecord] = []
     var providers: [ProviderRecord] = []
     var models: [ModelRecord] = []
+    var prompts: [PromptTemplate] = []
     var messages: [MessageRecord] = []
     var selectedID: String?
     var draft = ""
-    var search = ""
+    var draftAttachments: [MessageAttachment] = []
+    var search = "" { didSet { scheduleSearch() } }
+    var searchHits: [ConversationSearchHit] = []
     var sidebarVisible = false
+    var isPinned = false
+    var slashMenuOpen = false
     var isLoading = true
     var isSwitchingConversation = false
     var activeConversationID: String?
     var notice: String?
     var focusRequest = 0
+    var searchFocusRequest = 0
+    var modelMenuRequest = 0
+    var settingsTabRequest: String?
     var theme: TalkTheme = TalkTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .aurora {
         didSet {
             UserDefaults.standard.set(theme.rawValue, forKey: "theme")
@@ -40,23 +49,46 @@ final class AppState {
     var onHide: (() -> Void)?
     var onShortcutChange: (() -> Void)?
     var onThemeChange: (() -> Void)?
+    @ObservationIgnored let attachmentStore = AttachmentStore.shared
     @ObservationIgnored private let client = ChatClient()
     @ObservationIgnored private var store: ChatStore?
     @ObservationIgnored private var generation: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var liveMessage: MessageRecord?
     @ObservationIgnored private var selectionVersion = 0
+    @ObservationIgnored private var draftAttachmentsByConversation: [String: [MessageAttachment]] = [:]
 
     var selectedConversation: ConversationRecord? { conversations.first { $0.id == selectedID } }
     var selectedModel: ModelRecord? { models.first { $0.id == selectedConversation?.modelID } }
     var enabledModels: [ModelRecord] {
         models.filter { model in model.enabled && providers.contains { $0.id == model.providerID && $0.enabled } }
     }
+    var welcomePrompts: [PromptTemplate] { Array(prompts.filter(\.pinnedToWelcome).prefix(4)) }
+    var contextUsage: ContextUsage { ContextBuilder.inspect(messages: messages, draft: draft) }
+    var thinkingEnabled: Bool {
+        (selectedConversation?.thinkingEnabled ?? false) && (selectedModel?.supportsThinking ?? false)
+    }
     var filteredConversations: [ConversationRecord] {
-        search.isEmpty ? conversations : conversations.filter { $0.title.localizedCaseInsensitiveContains(search) }
+        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return conversations }
+        if searchHits.isEmpty {
+            return conversations.filter { $0.title.localizedCaseInsensitiveContains(needle) }
+        }
+        let lookup = Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
+        return searchHits.compactMap { lookup[$0.conversationID] }
     }
     var isGenerating: Bool { activeConversationID != nil }
     var isCurrentGenerating: Bool { activeConversationID == selectedID && activeConversationID != nil }
+
+    func searchSnippet(for conversationID: String) -> String? {
+        searchHits.first { $0.conversationID == conversationID }?.snippet
+    }
+
+    func openSettings(tab: String? = nil) {
+        if let tab { settingsTabRequest = tab }
+        onOpenSettings?()
+    }
 
     func load() async {
         do {
@@ -75,6 +107,25 @@ final class AppState {
         conversations = snapshot.conversations
         providers = snapshot.providers
         models = snapshot.models
+        prompts = snapshot.prompts
+        if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            scheduleSearch()
+        }
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let store else { searchHits = []; return }
+        searchTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+                try Task.checkCancellation()
+                let hits = try await store.searchConversations(query: query)
+                guard self.search.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+                self.searchHits = hits
+            } catch is CancellationError { } catch { notice = "搜索失败：\(error.localizedDescription)" }
+        }
     }
 
     func select(_ id: String) async {
@@ -84,11 +135,13 @@ final class AppState {
         isSwitchingConversation = true
         defer { if selectionVersion == version { isSwitchingConversation = false } }
         do {
+            if let oldID = selectedID { draftAttachmentsByConversation[oldID] = draftAttachments }
             await flushDraft()
             guard selectionVersion == version else { return }
             selectedID = id
             messages = []
             draft = conversations.first { $0.id == id }?.draft ?? ""
+            draftAttachments = draftAttachmentsByConversation[id] ?? []
             let loaded = try await store.messages(for: id)
             guard selectedID == id, selectionVersion == version else { return }
             messages = loaded
@@ -148,14 +201,177 @@ final class AppState {
     func delete(_ id: String) async {
         guard id != activeConversationID, let store else { return }
         do {
-            if selectedID == id { draftTask?.cancel(); selectedID = nil; draft = ""; messages = [] }
-            try await store.deleteConversation(id)
+            if let pending = draftAttachmentsByConversation.removeValue(forKey: id) {
+                attachmentStore.remove(pending)
+            }
+            if selectedID == id {
+                draftTask?.cancel()
+                attachmentStore.remove(draftAttachments)
+                draftAttachments = []
+                selectedID = nil; draft = ""; messages = []
+            }
+            let removed = try await store.deleteConversation(id)
+            attachmentStore.remove(removed)
             try await reload()
             if selectedID == nil {
                 if let next = conversations.first { await select(next.id) }
                 else { await newConversation() }
             }
         } catch { notice = error.localizedDescription }
+    }
+
+    func togglePin(_ id: String) async {
+        guard var conversation = conversations.first(where: { $0.id == id }), let store else { return }
+        conversation.isPinned.toggle()
+        do { try await store.saveConversation(conversation); try await reload() }
+        catch { notice = error.localizedDescription }
+    }
+
+    func toggleThinking() async {
+        guard !isCurrentGenerating, var conversation = selectedConversation, let store else { return }
+        conversation.thinkingEnabled.toggle()
+        do { try await store.saveConversation(conversation); try await reload() }
+        catch { notice = error.localizedDescription }
+    }
+
+    func insertContextDivider() async {
+        guard !isCurrentGenerating, let store, let conversation = selectedConversation,
+              let model = selectedModel ?? enabledModels.first else { return }
+        if messages.isEmpty { notice = "当前对话还没有消息，无需分隔上下文。"; return }
+        if messages.last?.role == .divider { return }
+        let divider = MessageRecord(conversationID: conversation.id, turnID: UUID().uuidString,
+                                    role: .divider, content: "", status: .complete,
+                                    providerID: model.providerID, modelID: model.id, actualModel: model.modelID)
+        do {
+            try await store.saveMessage(divider)
+            messages.append(divider)
+        } catch { notice = error.localizedDescription }
+    }
+
+    func deleteMessage(_ id: String) async {
+        guard !isCurrentGenerating, let store else { return }
+        do {
+            let removed = try await store.deleteMessage(id)
+            attachmentStore.remove(removed)
+            messages.removeAll { $0.id == id }
+        } catch { notice = error.localizedDescription }
+    }
+
+    func deleteTurn(_ turnID: String) async {
+        guard !isCurrentGenerating, let store, let conversationID = selectedID else { return }
+        do {
+            let removed = try await store.deleteTurn(conversationID: conversationID, turnID: turnID)
+            attachmentStore.remove(removed)
+            messages.removeAll { $0.turnID == turnID }
+        } catch { notice = error.localizedDescription }
+    }
+
+    func addAttachment(image: NSImage) {
+        guard draftAttachments.count < AttachmentStore.maxAttachmentsPerMessage else {
+            notice = ChatError.tooManyAttachments.localizedDescription; return
+        }
+        do {
+            let saved = try attachmentStore.save(image: image)
+            draftAttachments.append(saved)
+            if let id = selectedID { draftAttachmentsByConversation[id] = draftAttachments }
+        } catch { notice = error.localizedDescription }
+    }
+
+    func addAttachment(fileURL: URL) {
+        guard draftAttachments.count < AttachmentStore.maxAttachmentsPerMessage else {
+            notice = ChatError.tooManyAttachments.localizedDescription; return
+        }
+        do {
+            let saved = try attachmentStore.save(fileURL: fileURL)
+            draftAttachments.append(saved)
+            if let id = selectedID { draftAttachmentsByConversation[id] = draftAttachments }
+        } catch { notice = error.localizedDescription }
+    }
+
+    func removeDraftAttachment(_ id: String) {
+        guard let index = draftAttachments.firstIndex(where: { $0.id == id }) else { return }
+        let removed = draftAttachments.remove(at: index)
+        attachmentStore.remove([removed])
+        if let cid = selectedID { draftAttachmentsByConversation[cid] = draftAttachments }
+    }
+
+    func pasteClipboardIntoDraft() {
+        let board = NSPasteboard.general
+        if let image = NSImage(pasteboard: board) {
+            addAttachment(image: image)
+            focusRequest += 1
+            return
+        }
+        if let urls = board.readObjects(forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let images = urls.filter { url in
+                guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+                return type.conforms(to: .image)
+            }
+            if !images.isEmpty {
+                for url in images.prefix(AttachmentStore.maxAttachmentsPerMessage - draftAttachments.count) {
+                    addAttachment(fileURL: url)
+                }
+                focusRequest += 1
+                return
+            }
+        }
+        if let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            let quoted = text.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")
+            let merged = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "\(quoted)\n\n"
+                : "\(draft)\n\n\(quoted)\n\n"
+            setDraft(merged)
+            focusRequest += 1
+            return
+        }
+        notice = "剪贴板中没有可带入的文字或图片。"
+    }
+
+    func receiveServiceText(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let merged = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : "\(draft)\n\n\(text)"
+        setDraft(merged)
+        focusRequest += 1
+    }
+
+    func exportMarkdown(conversationID: String? = nil) async -> (title: String, markdown: String)? {
+        guard let store,
+              let id = conversationID ?? selectedID,
+              let conversation = conversations.first(where: { $0.id == id }) else { return nil }
+        do {
+            let list = (id == selectedID && !messages.isEmpty) ? messages : try await store.messages(for: id)
+            return (conversation.title, MarkdownExporter.export(conversation: conversation, messages: list))
+        } catch {
+            notice = "导出失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func exportMarkdownToFile(conversationID: String? = nil) {
+        Task {
+            guard let exported = await exportMarkdown(conversationID: conversationID) else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+            let safeName = exported.title.replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+            panel.nameFieldStringValue = "\(safeName.isEmpty ? "CornerTalk对话" : safeName).md"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                try exported.markdown.write(to: url, atomically: true, encoding: .utf8)
+                notice = "已导出 Markdown：\(url.lastPathComponent)"
+            } catch { notice = "写入文件失败：\(error.localizedDescription)" }
+        }
+    }
+
+    func copyMarkdown(conversationID: String? = nil) {
+        Task {
+            guard let exported = await exportMarkdown(conversationID: conversationID) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(exported.markdown, forType: .string)
+            notice = "已将整段对话复制为 Markdown。"
+        }
     }
 
     func switchModel(_ id: String, newSession: Bool) async {
@@ -173,13 +389,74 @@ final class AppState {
     func saveProvider(_ provider: ProviderRecord, key: String, removeKey: Bool = false) async throws {
         guard let store else { return }
         guard !providerBusy(provider.id) else { return }
-        _ = try ChatClient.endpoint(provider.baseURL)
-        if removeKey { try KeychainStore.remove(provider.keyReference) }
+        var clean = provider
+        clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.baseURL = clean.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.name.isEmpty else { throw SettingsError.emptyProviderName }
+        _ = try ChatClient.endpoint(clean.baseURL)
+        if removeKey { try KeychainStore.remove(clean.keyReference) }
         else if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try KeychainStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines), reference: provider.keyReference)
+            try KeychainStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines), reference: clean.keyReference)
         }
-        try await store.saveProvider(provider)
+        try await store.saveProvider(clean)
         try await reload()
+    }
+
+    func providerInUse(_ id: String) async -> Bool {
+        guard let store else { return true }
+        return (try? await store.providerInUse(id)) ?? true
+    }
+
+    func deleteProvider(_ id: String) async throws -> Bool {
+        guard let store, !providerBusy(id) else { return false }
+        let removed = try await store.deleteProvider(id)
+        if removed {
+            try? KeychainStore.remove("provider.\(id)")
+            try await reload()
+        }
+        return removed
+    }
+
+    func testConnection(provider: ProviderRecord, model: ModelRecord, pendingKey: String) async throws -> Int {
+        let trimmed = pendingKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = try KeychainStore.read(provider.keyReference)
+        let key = trimmed.isEmpty ? saved : trimmed
+        let isLocal = ChatClient.isLocalEndpoint(provider.baseURL)
+        if !isLocal, (key == nil || key?.isEmpty == true) {
+            throw SettingsError.missingKey(provider.name)
+        }
+        return try await client.testConnection(provider: provider, model: model, key: key)
+    }
+
+    func savePrompt(_ prompt: PromptTemplate) async throws {
+        guard let store else { return }
+        var clean = prompt
+        clean.title = clean.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.subtitle = clean.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cmd = clean.slashCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cmd.hasPrefix("/") { cmd.removeFirst() }
+        clean.slashCommand = cmd
+        guard !clean.title.isEmpty, !clean.slashCommand.isEmpty, !clean.slashCommand.contains(" "),
+              !clean.template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SettingsError.invalidPrompt
+        }
+        if prompts.contains(where: { $0.id != clean.id && $0.slashCommand.caseInsensitiveCompare(clean.slashCommand) == .orderedSame }) {
+            throw SettingsError.duplicateCommand(clean.slashCommand)
+        }
+        try await store.savePrompt(clean)
+        try await reload()
+    }
+
+    func deletePrompt(_ id: String) async {
+        guard let store else { return }
+        do { try await store.deletePrompt(id); try await reload() }
+        catch { notice = error.localizedDescription }
+    }
+
+    func resetDefaultPrompts() async {
+        guard let store else { return }
+        do { try await store.resetDefaultPrompts(); try await reload() }
+        catch { notice = error.localizedDescription }
     }
 
     func saveModel(_ model: ModelRecord) async throws {
@@ -200,6 +477,7 @@ final class AppState {
     func modelBusy(_ id: String) -> Bool { isGenerating && liveMessage?.modelID == id }
 
     private func confirmSending(_ provider: ProviderRecord) -> Bool {
+        if ChatClient.isLocalEndpoint(provider.baseURL) { return true }
         let consentID = "\(provider.id)|\(provider.baseURL)"
         var approved = UserDefaults.standard.stringArray(forKey: "approvedEndpoints") ?? []
         if approved.contains(consentID) { return true }
@@ -214,7 +492,29 @@ final class AppState {
         return true
     }
 
-    func send(retrying retry: MessageRecord? = nil) {
+    func editAndResend(userMessage: MessageRecord, newContent: String) {
+        let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, !isSwitchingConversation, !isLoading,
+              !trimmed.isEmpty || !userMessage.attachments.isEmpty,
+              let store, let conversationID = selectedID else { return }
+        Task {
+            do {
+                let removed = try await store.deleteMessagesAfter(conversationID: conversationID,
+                                                                  messageID: userMessage.id, inclusive: false)
+                attachmentStore.remove(removed)
+                var updated = userMessage
+                updated.content = trimmed
+                try await store.saveMessage(updated)
+                if let index = messages.firstIndex(where: { $0.id == userMessage.id }) {
+                    messages[index] = updated
+                    messages = Array(messages.prefix(index + 1))
+                }
+                send(resendingUser: updated)
+            } catch { notice = error.localizedDescription }
+        }
+    }
+
+    func send(retrying retry: MessageRecord? = nil, resendingUser resentUser: MessageRecord? = nil) {
         guard !isGenerating, !isSwitchingConversation, !isLoading,
               let store, var conversation = selectedConversation else { return }
         guard var model = models.first(where: { $0.id == (retry?.modelID ?? conversation.modelID) }), model.enabled,
@@ -222,31 +522,64 @@ final class AppState {
             notice = "当前模型已停用，请切换模型或检查设置。"; onOpenSettings?(); return
         }
         let input: String
+        let currentAttachments: [MessageAttachment]
+        let historySource: [MessageRecord]
         if let retry {
-            guard retry.role == .assistant, retry.status != .complete, retry.status != .generating,
+            guard retry.role == .assistant, retry.status != .generating,
                   messages.last?.id == retry.id,
                   let user = messages.first(where: { $0.turnID == retry.turnID && $0.role == .user }) else { return }
             input = user.content
+            currentAttachments = user.attachments
+            historySource = messages.filter { $0.turnID != retry.turnID }
             model.modelID = retry.actualModel
-        } else { input = draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard !input.isEmpty else { return }
+        } else if let resentUser {
+            input = resentUser.content
+            currentAttachments = resentUser.attachments
+            historySource = messages.filter { $0.turnID != resentUser.turnID }
+        } else {
+            input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            currentAttachments = draftAttachments
+            historySource = messages
+        }
+        guard !input.isEmpty || !currentAttachments.isEmpty else { return }
         do {
-            guard let key = try KeychainStore.read(provider.keyReference), !key.isEmpty else {
+            let isLocal = ChatClient.isLocalEndpoint(provider.baseURL)
+            let key = try KeychainStore.read(provider.keyReference)
+            if !isLocal, (key == nil || key?.isEmpty == true) {
                 notice = "请先在设置中保存 \(provider.name) 的 API Key。"; onOpenSettings?(); return
             }
-            let context = try ContextBuilder.build(messages: messages, input: input)
-            let request = try ChatClient.request(provider: provider, model: model, key: key, messages: context)
+            let activeHistory = ContextBuilder.activeMessages(from: historySource)
+            let hasAnyImage = !currentAttachments.isEmpty
+                || activeHistory.contains { $0.role == .user && !$0.attachments.isEmpty }
+            if hasAnyImage && !model.supportsVision { throw ChatError.visionUnsupported }
+            let resolver: (MessageAttachment) -> String? = { [attachmentStore] in attachmentStore.dataURI(for: $0) }
+            let context = try ContextBuilder.build(messages: historySource, input: input,
+                                                   attachments: currentAttachments, dataURIResolver: resolver)
+            let useThinking = conversation.thinkingEnabled && model.supportsThinking
+            let request = try ChatClient.request(provider: provider, model: model, key: key,
+                                                 messages: context, thinkingEnabled: useThinking)
             guard confirmSending(provider) else { return }
-            let turnID = retry?.turnID ?? UUID().uuidString
-            let user = retry == nil ? MessageRecord(conversationID: conversation.id, turnID: turnID, role: .user,
-                content: input, providerID: provider.id, modelID: model.id, actualModel: model.modelID) : nil
+            let turnID = retry?.turnID ?? resentUser?.turnID ?? UUID().uuidString
+            let user: MessageRecord?
+            if retry == nil && resentUser == nil {
+                user = MessageRecord(conversationID: conversation.id, turnID: turnID, role: .user,
+                    content: input, providerID: provider.id, modelID: model.id, actualModel: model.modelID,
+                    attachments: currentAttachments)
+            } else { user = nil }
             var answer = retry ?? MessageRecord(conversationID: conversation.id, turnID: turnID, role: .assistant,
                 status: .generating, providerID: provider.id, modelID: model.id, actualModel: model.modelID)
             answer.content = ""; answer.reasoning = ""; answer.error = nil
             answer.finishReason = nil; answer.totalTokens = nil; answer.status = .generating
             conversation.updatedAt = Date()
-            if messages.isEmpty { conversation.title = String(input.prefix(20)).replacingOccurrences(of: "\n", with: " ") }
-            if retry == nil { conversation.draft = ""; draftTask?.cancel(); draft = "" }
+            if !messages.contains(where: { $0.role == .user }) {
+                let rawTitle = input.isEmpty ? "图片对话" : input
+                conversation.title = String(rawTitle.prefix(20)).replacingOccurrences(of: "\n", with: " ")
+            }
+            if retry == nil && resentUser == nil {
+                conversation.draft = ""; draftTask?.cancel(); draft = ""
+                draftAttachments = []
+                draftAttachmentsByConversation[conversation.id] = []
+            }
             activeConversationID = conversation.id
             liveMessage = answer
             if let user { messages.append(user) }
@@ -279,7 +612,7 @@ final class AppState {
                         }
                     }
                     try Task.checkCancellation()
-                    guard !answer.content.isEmpty else { throw ChatError.malformedStream }
+                    guard !answer.content.isEmpty || !answer.reasoning.isEmpty else { throw ChatError.malformedStream }
                     answer.status = .complete
                 } catch {
                     if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -315,12 +648,29 @@ final class AppState {
 
     func stop() { generation?.cancel() }
     func shutdown() async {
+        searchTask?.cancel()
         stop(); await generation?.value; await flushDraft()
+        attachmentStore.remove(draftAttachments)
+        for pending in draftAttachmentsByConversation.values { attachmentStore.remove(pending) }
+        draftAttachments.removeAll()
+        draftAttachmentsByConversation.removeAll()
         client.session.invalidateAndCancel()
     }
 }
 
 enum SettingsError: LocalizedError {
     case emptyModel
-    var errorDescription: String? { "显示名称和 model ID 不能为空。" }
+    case emptyProviderName
+    case missingKey(String)
+    case invalidPrompt
+    case duplicateCommand(String)
+    var errorDescription: String? {
+        switch self {
+        case .emptyModel: "显示名称和 model ID 不能为空。"
+        case .emptyProviderName: "服务商名称不能为空。"
+        case .missingKey(let name): "请先配置 \(name) 的 API Key。"
+        case .invalidPrompt: "标题、触发词（不含空格）和提示内容均不能为空。"
+        case .duplicateCommand(let cmd): "触发词 /\(cmd) 已存在，请换一个。"
+        }
+    }
 }

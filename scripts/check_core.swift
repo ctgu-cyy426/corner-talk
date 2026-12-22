@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import GRDB
 
 // 不启动应用，不访问真实服务商；可在仅安装 Command Line Tools 时运行。
 @main
@@ -24,27 +25,55 @@ struct CoreChecks {
         try require(true, "16 种分块大小下的 UTF-8 / CRLF / 注释 / DONE")
         var parser = SSEParser()
         try require(try parser.feed(Data("data: 一\ndata: 二\n\n".utf8)) == ["一\n二"], "多 data 行合并")
+        try require(try CompletionChunk.events(from: "{\"choices\":[{\"delta\":{\"reasoning\":\"思路\"}}]}") == [.reasoning("思路")], "兼容 reasoning 思考字段")
         try require(try CompletionChunk.events(from: "{\"choices\":[],\"usage\":{\"total_tokens\":8}}") == [.usage(8)], "API 用量解析")
         try require(try ChatClient.endpoint("https://ark.cn-beijing.volces.com/api/v3/").path == "/api/v3/chat/completions", "保留方舟 Base URL 路径")
+        try require(try ChatClient.endpoint("http://localhost:11434/v1").absoluteString == "http://localhost:11434/v1/chat/completions", "本机 localhost 允许 HTTP")
+        try require(try ChatClient.endpoint("http://127.0.0.1:1234/v1/").absoluteString == "http://127.0.0.1:1234/v1/chat/completions", "本机 127.0.0.1 允许 HTTP")
+        try require(try ChatClient.endpoint("http://[::1]:8080/v1").path == "/v1/chat/completions", "本机 IPv6 回环允许 HTTP")
         for url in ["http://example.com", "https://user:secret@example.com", "https://example.com?key=x"] {
             do { _ = try ChatClient.endpoint(url); throw CheckFailure(title: "拒绝不安全地址") }
             catch is ChatError { }
         }
-        try require(true, "拒绝 HTTP、URL 内凭据与查询参数")
+        try require(true, "拒绝公网 HTTP、URL 内凭据与查询参数")
         let provider = ProviderRecord(id: "doubao", kind: .doubao, name: "豆包", baseURL: "https://example.com/api/v3")
         let model = ModelRecord(providerID: provider.id, name: "测试", modelID: "opened-model")
         let request = try ChatClient.request(provider: provider, model: model, key: "test-placeholder", messages: [])
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-        try require(body["stream_options"] == nil && (body["thinking"] as? [String: String])?["type"] == "disabled", "服务商支持字段与非思考模式")
+        try require(body["stream_options"] == nil && (body["thinking"] as? [String: String])?["type"] == "disabled", "服务商支持字段与默认非思考模式")
+        let thinkingReq = try ChatClient.request(provider: provider, model: model, key: "test-placeholder", messages: [], thinkingEnabled: true)
+        let thinkingBody = try JSONSerialization.jsonObject(with: thinkingReq.httpBody!) as! [String: Any]
+        try require((thinkingBody["thinking"] as? [String: String])?["type"] == "enabled", "开启深度思考发送 enabled")
+        let localProvider = ProviderRecord(id: "ollama", kind: .custom, name: "Ollama", baseURL: "http://localhost:11434/v1")
+        let localModel = ModelRecord(providerID: "ollama", name: "Qwen", modelID: "qwen2.5", supportsThinking: false, supportsVision: true)
+        let localReq = try ChatClient.request(provider: localProvider, model: localModel, key: nil, messages: [])
+        let localBody = try JSONSerialization.jsonObject(with: localReq.httpBody!) as! [String: Any]
+        try require(localReq.value(forHTTPHeaderField: "Authorization") == nil && localBody["thinking"] == nil, "本机免密钥请求头与无 thinking 字段")
         var history: [MessageRecord] = []
         for index in 0..<25 {
             history.append(MessageRecord(conversationID: "c", turnID: "\(index)", role: .user, content: "问\(index)", providerID: "p", modelID: "m", actualModel: "m"))
             history.append(MessageRecord(conversationID: "c", turnID: "\(index)", role: .assistant, content: "答\(index)", status: index == 24 ? .failed : .complete, providerID: "p", modelID: "m", actualModel: "m"))
         }
         let context = try ContextBuilder.build(messages: history, input: "当前")
-        try require(context.count == 42 && context[1].content == "问4" && !context.contains { $0.content == "答24" }, "20 个完整轮次，排除失败回答")
+        try require(context.count == 42 && context[1].textContent == "问4" && !context.contains { $0.textContent == "答24" }, "20 个完整轮次，排除失败回答")
         let cropped = try ContextBuilder.build(messages: history, input: "当前", maxCharacters: ContextBuilder.system.count + 10)
-        try require(cropped.reduce(0) { $0 + $1.content.count } <= ContextBuilder.system.count + 10 && (cropped.count - 2).isMultiple(of: 2), "字符预算按完整轮次裁剪")
+        try require(cropped.reduce(0) { $0 + $1.content.characterCount } <= ContextBuilder.system.count + 10 && (cropped.count - 2).isMultiple(of: 2), "字符预算按完整轮次裁剪")
+        var withDivider = history
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "div", role: .divider, providerID: "p", modelID: "m", actualModel: "m"))
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "after", role: .user, content: "新问题", providerID: "p", modelID: "m", actualModel: "m"))
+        withDivider.append(MessageRecord(conversationID: "c", turnID: "after", role: .assistant, content: "新回答", status: .complete, providerID: "p", modelID: "m", actualModel: "m"))
+        let divided = try ContextBuilder.build(messages: withDivider, input: "接着聊")
+        try require(divided.count == 4 && divided[1].textContent == "新问题", "上下文分隔线截断旧历史")
+        let usage = ContextBuilder.inspect(messages: withDivider, draft: "接着聊")
+        try require(usage.turns == 1 && !usage.exceedsLimit, "上下文透明化统计")
+        let dummyAttachment = MessageAttachment(id: "a1", filename: "a1.jpg", mimeType: "image/jpeg", width: 100, height: 100)
+        let visionContext = try ContextBuilder.build(messages: [], input: "看图", attachments: [dummyAttachment],
+                                                     dataURIResolver: { _ in "data:image/jpeg;base64,AAAA" })
+        let visionReq = try ChatClient.request(provider: localProvider, model: localModel, key: nil, messages: visionContext)
+        let visionBody = try JSONSerialization.jsonObject(with: visionReq.httpBody!) as! [String: Any]
+        let wireMsgs = visionBody["messages"] as? [[String: Any]]
+        let userParts = wireMsgs?.last?["content"] as? [[String: Any]]
+        try require(userParts?.count == 2 && (userParts?[1]["type"] as? String) == "image_url", "多模态 image_url 请求编码")
         do { _ = try ContextBuilder.build(messages: [], input: String(repeating: "字", count: 24_001)); throw CheckFailure(title: "超限输入") }
         catch is ChatError { }
         try require(true, "超限输入不暗中截断")
@@ -56,9 +85,9 @@ struct CoreChecks {
         let path = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/check-\(UUID()).sqlite").path
         let store = try ChatStore(path: path)
         let snapshot = try await store.snapshot()
-        try require(snapshot.providers.count == 2 && snapshot.models.count == 2, "SQLite 初始迁移与模型预置")
-        let conversation = ConversationRecord(modelID: "deepseek-flash")
-        let user = MessageRecord(conversationID: conversation.id, turnID: "t", role: .user, content: "你好", providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
+        try require(snapshot.providers.count == 2 && snapshot.models.count == 2 && snapshot.prompts.count == 4, "SQLite v2 迁移、模型与默认指令预置")
+        var conversation = ConversationRecord(modelID: "deepseek-flash")
+        let user = MessageRecord(conversationID: conversation.id, turnID: "t", role: .user, content: "请帮我排查 Swift 并发报错", providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
         var answer = MessageRecord(conversationID: conversation.id, turnID: "t", role: .assistant, content: "部分", status: .generating, providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
         try await store.beginTurn(conversation: conversation, user: user, assistant: answer)
         try await store.saveDraft("草稿", for: conversation.id)
@@ -66,14 +95,54 @@ struct CoreChecks {
         let recovered = try await reopened.messages(for: conversation.id)
         let recoveredSnapshot = try await reopened.snapshot()
         try require(recovered.last?.status == .interrupted && recoveredSnapshot.conversations.first?.draft == "草稿", "重启恢复草稿并标记中断")
-        answer.status = .complete; answer.content = "重试成功"
+        answer.status = .complete; answer.content = "重试成功，关于 Actor 隔离机制说明"; answer.reasoning = "先检查并发域"
         try await reopened.beginTurn(conversation: conversation, user: nil, assistant: answer)
         try require(try await reopened.messages(for: conversation.id).count == 2, "重试替换原回答，不重复插入用户消息")
+        let ftsHits = try await reopened.searchConversations(query: "Actor")
+        let shortHits = try await reopened.searchConversations(query: "报错")
+        try require(ftsHits.first?.conversationID == conversation.id && ftsHits.first?.snippet != nil && shortHits.first?.conversationID == conversation.id, "FTS5 长词与中文短词全文搜索")
+        let conv2 = ConversationRecord(title: "第二段对话", modelID: "deepseek-flash", updatedAt: Date().addingTimeInterval(60))
+        try await reopened.saveConversation(conv2)
+        conversation.isPinned = true
+        try await reopened.saveConversation(conversation)
+        let orderedConvs = try await reopened.snapshot().conversations
+        try require(orderedConvs.first?.id == conversation.id, "置顶会话排在最前")
+        let exported = MarkdownExporter.export(conversation: conversation, messages: try await reopened.messages(for: conversation.id))
+        try require(exported.contains("# \(conversation.title)") && exported.contains("<summary>深度思考</summary>") && exported.contains("Actor 隔离机制"), "Markdown 导出含思考折叠块")
+        let custom = ProviderRecord(id: "custom-local", kind: .custom, name: "本机 Ollama", baseURL: "http://localhost:11434/v1")
+        try await reopened.saveProvider(custom)
+        let deletedCustom = try await reopened.deleteProvider("custom-local")
+        let deletedBuiltIn = try await reopened.deleteProvider("deepseek")
+        try require(deletedCustom && !deletedBuiltIn, "自定义服务商无引用可删，内置不可删")
+        let prompt = PromptTemplate(title: "写正则", slashCommand: "regex", template: "请写一个正则：")
+        try await reopened.savePrompt(prompt)
+        try require(try await reopened.snapshot().prompts.contains { $0.slashCommand == "regex" }, "快捷指令保存")
+        try await reopened.deletePrompt(prompt.id)
+        try await reopened.resetDefaultPrompts()
+        try require(try await reopened.snapshot().prompts.count == 4, "快捷指令删除与重置")
+        let attDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/att-\(UUID())")
+        let attStore = AttachmentStore(directory: attDir)
+        let sampleImg = NSImage(size: NSSize(width: 24, height: 24))
+        sampleImg.lockFocus(); NSColor.systemBlue.setFill(); NSRect(x: 0, y: 0, width: 24, height: 24).fill(); sampleImg.unlockFocus()
+        let savedAtt = try attStore.save(image: sampleImg)
+        try require(attStore.dataURI(for: savedAtt)?.hasPrefix("data:image/") == true, "图片附件落盘与 data URI 编码")
+        let turnUser = MessageRecord(conversationID: conversation.id, turnID: "turn-att", role: .user,
+                                     content: "看这张图", providerID: "deepseek", modelID: "deepseek-flash",
+                                     actualModel: "deepseek-flash", attachments: [savedAtt])
+        let turnAns = MessageRecord(conversationID: conversation.id, turnID: "turn-att", role: .assistant,
+                                    content: "收到", status: .complete,
+                                    providerID: "deepseek", modelID: "deepseek-flash", actualModel: "deepseek-flash")
+        try await reopened.beginTurn(conversation: conversation, user: turnUser, assistant: turnAns)
+        let removedAtts = try await reopened.deleteTurn(conversationID: conversation.id, turnID: "turn-att")
+        attStore.remove(removedAtts)
+        try require(removedAtts.map(\.id) == [savedAtt.id] && !FileManager.default.fileExists(atPath: attStore.url(for: savedAtt).path), "单轮删除同步清理附件文件")
+        try? FileManager.default.removeItem(at: attDir)
+        try await v1MigrationCheck()
         var disabled = snapshot.models.first { $0.id == "deepseek-flash" }!
         disabled.enabled = false; disabled.isDefault = false
         try await reopened.saveModel(disabled)
-        try require(try await reopened.messages(for: conversation.id).last?.content == "重试成功", "停用模型保留历史")
-        try await reopened.deleteConversation(conversation.id)
+        try require(try await reopened.messages(for: conversation.id).last?.content.contains("重试成功") == true, "停用模型保留历史")
+        _ = try await reopened.deleteConversation(conversation.id)
         try require(try await reopened.messages(for: conversation.id).isEmpty, "删除会话级联删除消息")
         let frame = NSRect(x: -1200, y: 40, width: 1200, height: 760)
         try require(WindowPlacement.iconOrigin(right: 24, bottom: 24, size: NSSize(width: 48, height: 48), frame: frame) == NSPoint(x: -72, y: 64), "多屏坐标与右下偏移")
@@ -93,6 +162,9 @@ struct CoreChecks {
         try require(WindowPlacement.iconOrigin(right: .nan, bottom: .infinity, size: iconSize, frame: iconBounds) == defaultOrigin, "无效位置偏好回退默认右下角")
         let chatOrigin = WindowPlacement.clamp(NSPoint(x: -420, y: -128), size: NSSize(width: 420, height: 600), to: visible)
         try require(chatOrigin == NSPoint(x: -420, y: -100), "聊天窗口仍避让 Dock，不受图标定位变更影响")
+        let expandedFrame = WindowPlacement.chatFrame(iconFrame: NSRect(x: -60, y: -188, width: 48, height: 48),
+            visibleFrame: visible, baseSize: NSSize(width: 500, height: 680), sidebarVisible: true)
+        try require(expandedFrame.width == 680 && expandedFrame.height == 680, "聊天窗口基础尺寸与侧栏增宽计算")
         let start = Date(timeIntervalSince1970: 0)
         let clock = StreamClock(started: start)
         do { try await clock.check(StreamTimeouts(), at: start.addingTimeInterval(31)); throw CheckFailure(title: "首字节超时") }
@@ -194,6 +266,49 @@ struct CoreChecks {
         catch is CancellationError { }
         catch let error as URLError where error.code == .cancelled { }
         try require(true, "用户停止取消消费者与底层流")
+        let testProvider = ProviderRecord(id: "t", kind: .custom, name: "测试", baseURL: "https://cornertalk.unit.test/ping")
+        let testModel = ModelRecord(providerID: "t", name: "M", modelID: "m", supportsThinking: false)
+        let latency = try await client.testConnection(provider: testProvider, model: testModel, key: "k")
+        try require(latency >= 1, "测试连接成功链路返回耗时")
+        let badProvider = ProviderRecord(id: "b", kind: .custom, name: "坏", baseURL: "https://cornertalk.unit.test/401")
+        do { _ = try await client.testConnection(provider: badProvider, model: testModel, key: "k"); throw CheckFailure(title: "测试连接 401") }
+        catch is ChatError { }
+        try require(true, "测试连接 401 错误映射")
+    }
+
+    static func v1MigrationCheck() async throws {
+        let legacyPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/legacy-v1-\(UUID()).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: legacyPath) }
+        do {
+            let dbQueue = try DatabaseQueue(path: legacyPath)
+            var v1 = DatabaseMigrator()
+            v1.registerMigration("initial_schema") { db in
+                try db.execute(sql: """
+                    CREATE TABLE providers (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, baseURL TEXT NOT NULL, enabled BOOLEAN NOT NULL);
+                    CREATE TABLE models (id TEXT PRIMARY KEY, providerID TEXT NOT NULL REFERENCES providers(id) ON DELETE RESTRICT, name TEXT NOT NULL, modelID TEXT NOT NULL, enabled BOOLEAN NOT NULL, isDefault BOOLEAN NOT NULL, supportsThinking BOOLEAN NOT NULL);
+                    CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, modelID TEXT NOT NULL REFERENCES models(id) ON DELETE RESTRICT, draft TEXT NOT NULL, createdAt DATETIME NOT NULL, updatedAt DATETIME NOT NULL);
+                    CREATE TABLE messages (id TEXT PRIMARY KEY, conversationID TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, turnID TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL, status TEXT NOT NULL, providerID TEXT NOT NULL REFERENCES providers(id) ON DELETE RESTRICT, modelID TEXT NOT NULL REFERENCES models(id) ON DELETE RESTRICT, actualModel TEXT NOT NULL, createdAt DATETIME NOT NULL, error TEXT, finishReason TEXT, totalTokens INTEGER);
+                    INSERT INTO providers VALUES ('deepseek', 'deepSeek', 'DeepSeek', 'https://api.deepseek.com', 1);
+                    INSERT INTO models VALUES ('deepseek-flash', 'deepseek', 'DeepSeek Flash', 'deepseek-flash', 1, 1, 1);
+                    INSERT INTO conversations VALUES ('legacy-conv', '旧版本对话', 'deepseek-flash', '旧草稿', '2025-01-01 00:00:00', '2025-01-01 00:00:00');
+                    INSERT INTO messages VALUES ('m1', 'legacy-conv', 't1', 'user', '历史迁移关键词测试', '', 'complete', 'deepseek', 'deepseek-flash', 'deepseek-flash', '2025-01-01 00:00:00', NULL, NULL, NULL);
+                    """)
+            }
+            try v1.migrate(dbQueue)
+        }
+        let upgraded = try ChatStore(path: legacyPath)
+        let snap = try await upgraded.snapshot()
+        let msgs = try await upgraded.messages(for: "legacy-conv")
+        let hits = try await upgraded.searchConversations(query: "迁移关键词")
+        try require(snap.conversations.first?.id == "legacy-conv"
+                    && snap.conversations.first?.isPinned == false
+                    && snap.conversations.first?.thinkingEnabled == false
+                    && snap.models.first?.supportsVision == false
+                    && snap.prompts.count == 4
+                    && msgs.first?.attachments.isEmpty == true
+                    && hits.first?.conversationID == "legacy-conv",
+                    "v1 旧库无缝升级至 v2_enhancements 并回填 FTS5")
     }
 }
 
@@ -203,8 +318,16 @@ final class CheckProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "cornertalk.unit.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let mode = request.url!.lastPathComponent
+        let components = request.url!.pathComponents.filter { $0 != "/" }
+        let mode = components.first ?? ""
         if mode == "waiting" { return }
+        if mode == "ping" {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: Int(mode) ?? 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         var text = "data: {\"choices\":[{\"delta\":{\"content\":\"你好🌿\"}}]}\r\n\r\n"

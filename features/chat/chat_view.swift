@@ -5,7 +5,11 @@ import AppKit
 struct ChatView: View {
     @Bindable var state: AppState
     @State private var pendingModel: ModelRecord?
+    @State private var showModelPopover = false
     @State private var bottomVisible = true
+    @State private var previewAttachment: MessageAttachment?
+    @State private var editingMessage: MessageRecord?
+
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
@@ -34,8 +38,9 @@ struct ChatView: View {
                     ComposerView(state: state)
                     HStack(spacing: 5) {
                         Circle().fill(state.theme.accent.opacity(0.65)).frame(width: 4, height: 4)
-                        Text(state.isGenerating ? "\(state.isCurrentGenerating ? "当前对话" : "另一段对话")正在回答 · 收起后仍会继续" : "你的桌面一角，随时有回应")
-                    }.font(.system(size: 9)).foregroundStyle(.tertiary).padding(.bottom, 13)
+                        Text(state.isGenerating ? "\(state.isCurrentGenerating ? "当前对话" : "另一段对话")正在回答 · 收起后仍会继续"
+                             : (state.isPinned ? "已图钉固定 · 点击外部不会收起" : "你的桌面一角，随时有回应"))
+                    }.font(.system(size: 9)).foregroundStyle(.tertiary).padding(.bottom, 12)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -59,50 +64,106 @@ struct ChatView: View {
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.18)))
         .tint(state.theme.ink)
+        .onChange(of: state.modelMenuRequest) { _, _ in
+            if !state.isCurrentGenerating { showModelPopover = true }
+        }
         .alert("切换到\(pendingModel?.name ?? "新模型")", isPresented: Binding(get: { pendingModel != nil }, set: { if !$0 { pendingModel = nil } })) {
             Button("继续已有上下文") { switchPending(newSession: false) }
             Button("新建对话") { switchPending(newSession: true) }
             Button("取消", role: .cancel) { pendingModel = nil }
         } message: { Text("继续会把最近的完整对话发送给新的模型；新建不会携带已有消息。") }
+        .sheet(item: $previewAttachment) { item in
+            AttachmentPreviewSheet(store: state.attachmentStore, attachment: item)
+        }
+        .sheet(item: $editingMessage) { msg in
+            EditMessageSheet(message: msg, hasFollowingMessages: state.messages.last?.turnID != msg.turnID) { updated in
+                state.editAndResend(userMessage: msg, newContent: updated)
+            }
+        }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             CornerMark(color: state.theme.accent, size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text("CornerTalk").font(.system(size: 14, weight: .semibold, design: .rounded))
                 Text("DESKTOP COMPANION").font(.system(size: 7, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
             }
             Spacer()
-            QuietIconButton(symbol: "sidebar.left", help: "会话手记") { state.sidebarVisible.toggle() }
-            QuietIconButton(symbol: "plus", help: "新建对话") { Task { await state.newConversation() } }
-            QuietIconButton(symbol: "slider.horizontal.3", help: "设置") { state.onOpenSettings?() }
-            QuietIconButton(symbol: "minus", help: "收起") { state.onHide?() }
-        }.padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 14)
+            Button { state.isPinned.toggle() } label: {
+                Image(systemName: state.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(state.isPinned ? state.theme.ink : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(state.isPinned ? state.theme.accent.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
+            }.buttonStyle(.plain).help(state.isPinned ? "取消固定（⌘⇧P）" : "图钉固定窗口（⌘⇧P）")
+            QuietIconButton(symbol: "sidebar.left", help: "会话手记（⌘\\）") { state.sidebarVisible.toggle() }
+            QuietIconButton(symbol: "plus", help: "新建对话（⌘N）") { Task { await state.newConversation() } }
+            Menu {
+                Button("导出为 Markdown…") { state.exportMarkdownToFile() }.disabled(state.messages.isEmpty)
+                Button("复制整段为 Markdown") { state.copyMarkdown() }.disabled(state.messages.isEmpty)
+                Divider()
+                Button("开启新上下文（⌘K）") { Task { await state.insertContextDivider() } }
+                    .disabled(state.isCurrentGenerating || state.messages.isEmpty)
+            } label: {
+                Image(systemName: "square.and.arrow.up").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary).frame(width: 28, height: 28)
+            }.menuStyle(.borderlessButton).fixedSize().help("导出与上下文")
+            QuietIconButton(symbol: "slider.horizontal.3", help: "设置（⌘,）") { state.openSettings() }
+            QuietIconButton(symbol: "minus", help: "收起（Esc）") { state.onHide?() }
+        }.padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 12)
     }
 
     private var modelBar: some View {
         HStack {
-            Menu {
-                ForEach(state.enabledModels) { model in
-                    Button {
-                        if model.id != state.selectedModel?.id {
-                            if state.messages.isEmpty { Task { await state.switchModel(model.id, newSession: false) } }
-                            else { pendingModel = model }
-                        }
-                    } label: {
-                        Text(model.name + (model.id == state.selectedModel?.id ? "  ✓" : ""))
-                    }
-                }
-                Divider()
-                Button("管理模型…") { state.onOpenSettings?() }
-            } label: {
+            Button { showModelPopover.toggle() } label: {
                 HStack(spacing: 6) {
                     Circle().fill(state.theme.accent).frame(width: 5, height: 5)
                     Text(state.selectedModel?.name ?? "选择模型").font(.system(size: 11, weight: .medium))
+                    if state.selectedModel?.supportsVision == true {
+                        Image(systemName: "eye").font(.system(size: 8)).foregroundStyle(.tertiary)
+                    }
                     Image(systemName: "chevron.down").font(.system(size: 8))
                 }
-            }.menuStyle(.borderlessButton).fixedSize().disabled(state.isCurrentGenerating)
+            }
+            .buttonStyle(.plain).disabled(state.isCurrentGenerating)
+            .help("切换模型（⌘M）")
+            .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(state.enabledModels) { model in
+                        Button {
+                            showModelPopover = false
+                            if model.id != state.selectedModel?.id {
+                                if state.messages.isEmpty { Task { await state.switchModel(model.id, newSession: false) } }
+                                else { pendingModel = model }
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(model.name).font(.system(size: 12))
+                                Spacer()
+                                if model.supportsVision {
+                                    Image(systemName: "eye").font(.system(size: 9)).foregroundStyle(.tertiary)
+                                }
+                                if model.id == state.selectedModel?.id {
+                                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(state.theme.ink)
+                                }
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    Divider().padding(.vertical, 2)
+                    Button {
+                        showModelPopover = false
+                        state.openSettings(tab: "models")
+                    } label: {
+                        Text("管理模型…").font(.system(size: 11)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                    }.buttonStyle(.plain)
+                }.padding(8).frame(minWidth: 210)
+            }
             Spacer()
             Text(state.messages.isEmpty ? "一段新的开始" : state.selectedConversation?.title ?? "")
                 .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
@@ -121,24 +182,35 @@ struct ChatView: View {
             Text("整理思绪，解开难题，或者只是聊聊。\n我在这里，陪你把下一步想清楚。")
                 .font(.system(size: 12 * state.textScale)).lineSpacing(5).foregroundStyle(.secondary)
             VStack(spacing: 8) {
-                suggestion("lightbulb", title: "接住一个灵感", subtitle: "把零散的念头，理成清晰的方向", prompt: "我有一个想法，想请你帮我一起梳理：")
-                suggestion("text.alignleft", title: "让表达更清楚", subtitle: "写作、润色，找到恰好的措辞", prompt: "请帮我润色下面这段文字，保留我的语气：\n")
-                suggestion("curlybraces", title: "拆开一个难题", subtitle: "代码与问题，一步一步来", prompt: "我遇到了一个问题，请帮我分析可能的原因：\n")
+                ForEach(state.welcomePrompts) { item in
+                    suggestion(item.symbol, title: item.title, subtitle: item.subtitle,
+                               command: "/\(item.slashCommand)", prompt: item.template)
+                }
             }.padding(.top, 2)
-            if state.providers.isEmpty || state.selectedModel == nil {
-                Button("先配置你的模型 →") { state.onOpenSettings?() }.buttonStyle(.plain).font(.system(size: 11))
+            HStack(spacing: 14) {
+                Button("自定义快捷指令 →") { state.openSettings(tab: "prompts") }
+                    .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.tertiary)
+                if state.providers.isEmpty || state.selectedModel == nil {
+                    Button("先配置你的模型 →") { state.openSettings(tab: "providers") }
+                        .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(state.theme.ink)
+                }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 26)
     }
 
-    private func suggestion(_ symbol: String, title: String, subtitle: String, prompt: String) -> some View {
+    private func suggestion(_ symbol: String, title: String, subtitle: String, command: String, prompt: String) -> some View {
         Button { state.setDraft(prompt); state.focusRequest += 1 } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(state.theme.ink)
                     .frame(width: 32, height: 32).background(state.theme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 12, weight: .medium))
-                    Text(subtitle).font(.system(size: 10)).foregroundStyle(.tertiary)
+                    HStack(spacing: 6) {
+                        Text(title).font(.system(size: 12, weight: .medium))
+                        Text(command).font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
+                    }
+                    if !subtitle.isEmpty {
+                        Text(subtitle).font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                 }
                 Spacer()
                 Image(systemName: "arrow.up.left").font(.system(size: 9)).foregroundStyle(.tertiary)
@@ -150,9 +222,14 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     ForEach(state.messages) { message in
-                        MessageView(message: message, state: state).id(message.id)
+                        MessageView(
+                            message: message,
+                            state: state,
+                            onPreviewAttachment: { previewAttachment = $0 },
+                            onEditUserMessage: { editingMessage = $0 }
+                        ).id(message.id)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear { bottomVisible = true }.onDisappear { bottomVisible = false }
@@ -160,6 +237,7 @@ struct ChatView: View {
             }
             .onChange(of: state.messages.count) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: state.messages.last?.content) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: state.messages.last?.reasoning) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: state.selectedID) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
         }
@@ -175,8 +253,39 @@ struct ChatView: View {
 struct MessageView: View {
     let message: MessageRecord
     var state: AppState
-    @State private var copied = false
+    var onPreviewAttachment: (MessageAttachment) -> Void
+    var onEditUserMessage: (MessageRecord) -> Void
+    @State private var hovering = false
+    @State private var reasoningExpanded: Bool?
+
+    private var isReasoningOpen: Bool {
+        if let reasoningExpanded { return reasoningExpanded }
+        return message.status == .generating && message.content.isEmpty
+    }
+
     var body: some View {
+        if message.role == .divider {
+            dividerRow
+        } else {
+            messageBlock
+                .onHover { hovering = $0 }
+        }
+    }
+
+    private var dividerRow: some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(state.theme.accent.opacity(0.22)).frame(height: 1)
+            Text("已开启新上下文").font(.system(size: 9)).foregroundStyle(.tertiary)
+            if !state.isCurrentGenerating {
+                Button("移除") { Task { await state.deleteMessage(message.id) } }
+                    .buttonStyle(.plain).font(.system(size: 9)).foregroundStyle(state.theme.ink)
+            }
+            Rectangle().fill(state.theme.accent.opacity(0.22)).frame(height: 1)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var messageBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 if message.role == .assistant { CornerMark(color: state.theme.accent, size: 18) }
@@ -188,46 +297,88 @@ struct MessageView: View {
                 }
             }
             if message.role == .user {
-                Text(message.content).font(.system(size: 13 * state.textScale)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                    .background(state.theme.accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 13))
-            } else if message.content.isEmpty && message.status == .generating {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text("正在想一想…").font(.system(size: 12)).foregroundStyle(.tertiary)
-                }
-            } else if !message.content.isEmpty {
-                Markdown(message.content)
-                    .markdownImageProvider(.asset)
-                    .markdownTextStyle { FontSize(13 * state.textScale) }
-                    .textSelection(.enabled)
-                    .markdownBlockStyle(\.codeBlock) { configuration in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(configuration.language ?? "代码").font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("复制代码") { copy(configuration.content) }.buttonStyle(.plain).font(.system(size: 10))
+                VStack(alignment: .leading, spacing: 8) {
+                    if !message.attachments.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(message.attachments) { item in
+                                Button { onPreviewAttachment(item) } label: {
+                                    if let img = state.attachmentStore.image(for: item) {
+                                        Image(nsImage: img).resizable().scaledToFill()
+                                            .frame(width: 72, height: 72)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 8).fill(state.theme.card)
+                                            .frame(width: 72, height: 72)
+                                            .overlay(Image(systemName: "photo").foregroundStyle(.tertiary))
+                                    }
+                                }.buttonStyle(.plain)
                             }
-                            ScrollView(.horizontal) { configuration.label.fixedSize(horizontal: true, vertical: false) }
-                        }.padding(12).background(state.theme.card, in: RoundedRectangle(cornerRadius: 10))
+                        }
                     }
-                    .environment(\.openURL, OpenURLAction { url in
-                        guard ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return .discarded }
-                        NSWorkspace.shared.open(url); return .handled
-                    })
-            }
-            if message.role == .assistant {
+                    if !message.content.isEmpty {
+                        Text(message.content).font(.system(size: 13 * state.textScale)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(12)
+                .background(state.theme.accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 13))
+                HStack(spacing: 12) {
+                    CopyFeedbackButton(title: "复制", content: message.content)
+                        .disabled(message.content.isEmpty)
+                    if !state.isGenerating {
+                        Button("编辑重发") { onEditUserMessage(message) }.buttonStyle(.plain)
+                        Button("删除本轮") { Task { await state.deleteTurn(message.turnID) } }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .font(.system(size: 9)).foregroundStyle(state.theme.ink)
+                .opacity(hovering ? 1 : 0)
+                .animation(.easeOut(duration: 0.12), value: hovering)
+            } else {
+                if !message.reasoning.isEmpty { reasoningCard }
+                if message.content.isEmpty && message.reasoning.isEmpty && message.status == .generating {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在想一想…").font(.system(size: 12)).foregroundStyle(.tertiary)
+                    }
+                } else if !message.content.isEmpty {
+                    Markdown(message.content)
+                        .markdownImageProvider(.asset)
+                        .markdownTextStyle { FontSize(13 * state.textScale) }
+                        .textSelection(.enabled)
+                        .markdownBlockStyle(\.codeBlock) { configuration in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(configuration.language ?? "代码").font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
+                                    Spacer()
+                                    CopyFeedbackButton(title: "复制代码", content: configuration.content)
+                                        .font(.system(size: 10))
+                                }
+                                ScrollView(.horizontal) { configuration.label.fixedSize(horizontal: true, vertical: false) }
+                            }.padding(12).background(state.theme.card, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return .discarded }
+                            NSWorkspace.shared.open(url); return .handled
+                        })
+                }
                 HStack(spacing: 10) {
                     if message.status == .generating {
-                        Text("正在回答…").foregroundStyle(state.theme.ink)
+                        Text(message.content.isEmpty && !message.reasoning.isEmpty ? "正在深度思考…" : "正在回答…")
+                            .foregroundStyle(state.theme.ink)
                     } else {
-                        Button(copied ? "已复制" : "复制回答") { copy(message.content); copied = true }
-                            .buttonStyle(.plain).disabled(message.content.isEmpty)
+                        CopyFeedbackButton(title: "复制回答", content: message.content)
+                            .disabled(message.content.isEmpty)
+                        if message.id == state.messages.last?.id {
+                            Button(message.status == .complete ? "重新生成" : "重试") { state.send(retrying: message) }
+                                .buttonStyle(.plain).disabled(state.isGenerating)
+                        }
+                        if !state.isGenerating {
+                            Button("删除") { Task { await state.deleteTurn(message.turnID) } }
+                                .buttonStyle(.plain).foregroundStyle(.secondary)
+                        }
                         if message.status != .complete {
                             Text(message.status.title).foregroundStyle(.secondary)
-                            if message.id == state.messages.last?.id {
-                                Button("重试") { state.send(retrying: message) }.buttonStyle(.plain).disabled(state.isGenerating)
-                            }
                         } else {
                             Text(message.totalTokens.map { "\($0) tokens" } ?? "用量未知").foregroundStyle(.tertiary)
                         }
@@ -241,5 +392,118 @@ struct MessageView: View {
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
-    private func copy(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
+
+    private var reasoningCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button { reasoningExpanded = !isReasoningOpen } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isReasoningOpen ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                        Image(systemName: "brain").font(.system(size: 10))
+                        Text(message.status == .generating && message.content.isEmpty ? "正在深度思考…" : "深度思考过程")
+                            .font(.system(size: 10, weight: .medium))
+                    }.foregroundStyle(.secondary)
+                }.buttonStyle(.plain)
+                Spacer()
+                if isReasoningOpen {
+                    CopyFeedbackButton(title: "复制思考", content: message.reasoning)
+                        .font(.system(size: 9)).foregroundStyle(state.theme.ink)
+                }
+            }
+            if isReasoningOpen {
+                Text(message.reasoning)
+                    .font(.system(size: 11.5 * state.textScale))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(10)
+        .background(state.theme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(state.theme.accent.opacity(0.12)))
+    }
+}
+
+struct CopyFeedbackButton: View {
+    let title: String
+    let content: String
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button(copied ? "已复制" : title) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(content, forType: .string)
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if !Task.isCancelled { copied = false }
+            }
+        }.buttonStyle(.plain)
+    }
+}
+
+private struct AttachmentPreviewSheet: View {
+    let store: AttachmentStore
+    let attachment: MessageAttachment
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("\(attachment.width) × \(attachment.height)").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let image = store.image(for: attachment) {
+                Image(nsImage: image).resizable().scaledToFit()
+                    .frame(maxWidth: 680, maxHeight: 520)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                Text("无法加载图片文件").foregroundStyle(.secondary).padding(40)
+            }
+        }.padding(18).frame(minWidth: 360, minHeight: 280)
+    }
+}
+
+private struct EditMessageSheet: View {
+    let message: MessageRecord
+    let hasFollowingMessages: Bool
+    let onSave: (String) -> Void
+    @State private var text: String
+    @Environment(\.dismiss) private var dismiss
+
+    init(message: MessageRecord, hasFollowingMessages: Bool, onSave: @escaping (String) -> Void) {
+        self.message = message
+        self.hasFollowingMessages = hasFollowingMessages
+        self.onSave = onSave
+        _text = State(initialValue: message.content)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("编辑消息并重发").font(.system(size: 16, weight: .semibold))
+            TextEditor(text: $text)
+                .font(.system(size: 13))
+                .frame(minHeight: 110)
+                .padding(6)
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.25)))
+            if hasFollowingMessages {
+                Text("重新发送将删除此轮之后的后续对话，并基于修改后的内容重新生成回答。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("保存并重发") {
+                    onSave(text)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.attachments.isEmpty)
+            }
+        }.padding(20).frame(width: 400)
+    }
 }

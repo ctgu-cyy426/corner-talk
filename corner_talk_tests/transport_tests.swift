@@ -9,7 +9,8 @@ final class MockChatProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "cornertalk.unit.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let scenario = request.url?.lastPathComponent ?? ""
+        let components = request.url?.pathComponents.filter { $0 != "/" } ?? []
+        let scenario = components.first ?? ""
         if scenario == "waiting" {
             let task = Task {
                 do { try await Task.sleep(for: .seconds(5)); finish(scenario: "success") }
@@ -19,6 +20,14 @@ final class MockChatProtocol: URLProtocol, @unchecked Sendable {
         } else { finish(scenario: scenario) }
     }
     private func finish(scenario: String) {
+        if scenario == "ping" {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let status = Int(scenario) ?? 200
         let response = HTTPURLResponse(url: request.url!, statusCode: status,
             httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
@@ -97,11 +106,27 @@ struct TransportTests {
         do { try await consumer.value; Issue.record("取消后不应成功完成") }
         catch { #expect(error is CancellationError || (error as? URLError)?.code == .cancelled) }
     }
-    @Test("屏幕偏移与钳制，不越出 visibleFrame")
+    @Test("测试连接成功与鉴权失败")
+    func connectionTest() async throws {
+        let client = client()
+        defer { client.session.invalidateAndCancel() }
+        let ok = ProviderRecord(id: "ok", kind: .custom, name: "OK", baseURL: "https://cornertalk.unit.test/ping")
+        let model = ModelRecord(providerID: "ok", name: "M", modelID: "m", supportsThinking: false)
+        let ms = try await client.testConnection(provider: ok, model: model, key: "k")
+        #expect(ms >= 1)
+        let unauthorized = ProviderRecord(id: "bad", kind: .custom, name: "Bad", baseURL: "https://cornertalk.unit.test/401")
+        await #expect(throws: ChatError.self) {
+            _ = try await client.testConnection(provider: unauthorized, model: model, key: "k")
+        }
+    }
+    @Test("屏幕偏移、钳制与侧栏展开尺寸")
     func placement() {
         let frame = NSRect(x: -1200, y: 40, width: 1200, height: 760)
         let size = NSSize(width: 48, height: 48)
         #expect(WindowPlacement.iconOrigin(right: 24, bottom: 24, size: size, frame: frame) == NSPoint(x: -72, y: 64))
         #expect(WindowPlacement.clamp(NSPoint(x: 900, y: -500), size: size, to: frame) == NSPoint(x: -48, y: 40))
+        let chat = WindowPlacement.chatFrame(iconFrame: NSRect(x: -60, y: 52, width: 48, height: 48),
+            visibleFrame: frame, baseSize: NSSize(width: 500, height: 640), sidebarVisible: true)
+        #expect(chat.width == 680)
     }
 }

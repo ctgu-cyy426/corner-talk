@@ -43,9 +43,22 @@ struct ChatClient: Sendable {
         self.timeouts = timeouts
     }
 
+    static func isLocalHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
+    }
+
+    static func isLocalEndpoint(_ base: String) -> Bool {
+        guard let components = URLComponents(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = components.host else { return false }
+        return isLocalHost(host)
+    }
+
     static func endpoint(_ base: String) throws -> URL {
         guard var components = URLComponents(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
-              components.scheme == "https", let host = components.host, !host.isEmpty,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host, !host.isEmpty,
+              scheme == "https" || (scheme == "http" && isLocalHost(host)),
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil else { throw ChatError.invalidURL }
         components.path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -54,26 +67,46 @@ struct ChatClient: Sendable {
         return url
     }
 
-    static func request(provider: ProviderRecord, model: ModelRecord, key: String,
-                        messages: [WireMessage]) throws -> URLRequest {
+    static func request(provider: ProviderRecord, model: ModelRecord, key: String?,
+                        messages: [WireMessage], thinkingEnabled: Bool = false,
+                        stream: Bool = true, maxTokens: Int? = nil) throws -> URLRequest {
         struct Body: Encodable {
-            struct Thinking: Encodable { let type = "disabled" }
+            struct Thinking: Encodable { let type: String }
             struct StreamOptions: Encodable { let include_usage = true }
             let model: String
             let messages: [WireMessage]
-            let stream = true
+            let stream: Bool
+            let max_tokens: Int?
             let thinking: Thinking?
             let stream_options: StreamOptions?
         }
         var request = URLRequest(url: try endpoint(provider.baseURL))
         request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if let key, !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue(stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
+        let thinking = model.supportsThinking ? Body.Thinking(type: thinkingEnabled ? "enabled" : "disabled") : nil
+        let streamOptions = (stream && provider.kind == .deepSeek) ? Body.StreamOptions() : nil
         request.httpBody = try JSONEncoder().encode(Body(model: model.modelID, messages: messages,
-            thinking: model.supportsThinking ? .init() : nil,
-            stream_options: provider.kind == .deepSeek ? .init() : nil))
+            stream: stream, max_tokens: maxTokens, thinking: thinking, stream_options: streamOptions))
         return request
+    }
+
+    func testConnection(provider: ProviderRecord, model: ModelRecord, key: String?) async throws -> Int {
+        var req = try Self.request(provider: provider, model: model, key: key,
+                                   messages: [WireMessage(role: "user", content: "hi")],
+                                   thinkingEnabled: false, stream: false, maxTokens: 1)
+        req.timeoutInterval = 15
+        let start = Date()
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw ChatError.malformedStream }
+        try Self.validateStatus(http.statusCode)
+        guard !data.isEmpty, (try? JSONSerialization.jsonObject(with: data)) != nil else {
+            throw ChatError.malformedStream
+        }
+        return max(1, Int(Date().timeIntervalSince(start) * 1000))
     }
 
     static func validateStatus(_ code: Int) throws {
