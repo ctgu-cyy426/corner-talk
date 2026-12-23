@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+  <link rel="stylesheet" href="base.css" />
+  <link rel="stylesheet" href="chat.css" />
+  <title>CornerTalk</title>
+</head>
+<body>
+  <div class="panel" id="panel">
+    <div class="app" id="app">
+      <aside class="sidebar" id="sidebar">
+        <div class="side-head">
+          <div class="side-title">对话手记</div>
+          <button class="quiet-btn" id="btnNewSide" title="新建对话（Ctrl+N）"></button>
+        </div>
+        <div class="search-box">
+          <span id="searchIcon"></span>
+          <input id="searchInput" class="search-input" type="text" placeholder="搜索标题或消息" spellcheck="false" autocomplete="off" />
+          <button id="searchClear" class="search-clear hidden" title="清空搜索"></button>
+        </div>
+        <div class="conv-list" id="convList"></div>
+        <div class="side-foot" id="sideFoot"></div>
+      </aside>
+      <main class="main">
+        <header class="header" id="header">
+          <span id="headerMark"></span>
+          <div class="brand">
+            <div class="brand-name">CornerTalk</div>
+            <div class="brand-sub">DESKTOP COMPANION</div>
+          </div>
+          <div class="spacer"></div>
+          <button class="quiet-btn" id="btnPin" title="图钉固定窗口（Ctrl+Shift+P）"></button>
+          <button class="quiet-btn" id="btnSidebar" title="会话手记（Ctrl+\\）"></button>
+          <button class="quiet-btn" id="btnNew" title="新建对话（Ctrl+N）"></button>
+          <div class="menu-anchor">
+            <button class="quiet-btn" id="btnExport" title="导出与上下文"></button>
+            <div class="menu right hidden" id="exportMenu"></div>
+          </div>
+          <button class="quiet-btn" id="btnSettings" title="设置（Ctrl+,）"></button>
+          <button class="quiet-btn" id="btnHide" title="收起（Esc）"></button>
+        </header>
+        <div class="modelbar" id="modelBar">
+          <button class="model-pill" id="btnModel" title="切换模型（Ctrl+M）"></button>
+          <div class="menu left model-menu hidden" id="modelMenu"></div>
+          <div class="spacer"></div>
+          <div class="conv-caption" id="convTitle"></div>
+        </div>
+        <div class="content" id="content">
+          <div class="welcome hidden" id="welcome">
+            <div class="welcome-inner" id="welcomeInner"></div>
+          </div>
+          <div class="transcript hidden" id="transcript">
+            <div class="messages" id="messages"></div>
+          </div>
+          <div class="loading hidden" id="loading"><span class="spinner"></span></div>
+        </div>
+        <div class="notice hidden" id="noticeBar"></div>
+        <div class="composer" id="composer">
+          <div class="slash-menu hidden" id="slashMenu"></div>
+          <div class="composer-box" id="composerBox">
+            <div class="attach-strip hidden" id="attachStrip"></div>
+            <textarea id="editor" class="editor" rows="1" placeholder="把想法留在这里…  输入 / 呼出快捷指令" spellcheck="false" autocomplete="off"></textarea>
+            <div class="toolbar" id="toolbar"></div>
+          </div>
+        </div>
+        <div class="footer" id="footer"></div>
+      </main>
+    </div>
+    <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+    <div class="resize-layer" id="resizeLayer">
+      <div class="resize-edge left" data-edges="left"></div>
+      <div class="resize-edge right" data-edges="right"></div>
+      <div class="resize-edge top" data-edges="top"></div>
+      <div class="resize-edge bottom" data-edges="bottom"></div>
+      <div class="resize-corner tl" data-edges="left,top"></div>
+      <div class="resize-corner tr" data-edges="right,top"></div>
+      <div class="resize-corner bl" data-edges="left,bottom"></div>
+      <div class="resize-corner br" data-edges="right,bottom"></div>
+    </div>
+    <div class="modal-layer" id="modalLayer"></div>
+  </div>
+  <script src="icons.js"></script>
+  <script src="common.js"></script>
+  <script src="chat.js"></script>
+</body>
+</html>

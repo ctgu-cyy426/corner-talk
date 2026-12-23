@@ -1,0 +1,21 @@
+{
+  "name": "cornertalk-win",
+  "productName": "CornerTalk",
+  "version": "0.1.1",
+  "description": "CornerTalk Windows 11 版：藏在桌面一角的个人 AI 助手",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "make-icon": "electron scripts/make-icon.js",
+    "package": "node scripts/package-portable.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
+    "check": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\""
+  },
+  "devDependencies": {
+    "electron": "^45.0.0"
+  },
+  "dependencies": {
+    "markdown-it": "^15.0.0"
+  }
+}
