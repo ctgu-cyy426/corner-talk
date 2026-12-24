@@ -6,6 +6,7 @@ const {
 } = require('electron');
 const { WindowPlacement: WP } = require('../shared/placement');
 const { resolveTheme } = require('../shared/themes');
+const { appMenuTemplate } = require('../shared/app-menu');
 
 const MODIFIER_ACCELERATORS = { Alt: 'Alt', CtrlAlt: 'CommandOrControl+Alt', CtrlShift: 'CommandOrControl+Shift' };
 const KEY_ACCELERATORS = { Space: 'Space', K: 'K', J: 'J', Enter: 'Return' };
@@ -142,28 +143,57 @@ class WindowCoordinator {
       this.tray = new Tray(nativeImage.createFromPath(this.iconPath));
     }
     this.tray.setToolTip('CornerTalk');
-    const menu = Menu.buildFromTemplate([
-      { label: '打开 CornerTalk', click: () => this.showChat() },
-      {
-        label: '新建对话',
-        click: () => {
-          Promise.resolve(this.state.newConversation()).then(() => {
-            this.state.emit();
-            this.showChat();
-          });
-        },
-      },
-      { type: 'separator' },
-      { label: '设置…', click: () => this.openSettings() },
-      { type: 'separator' },
-      { label: '退出 CornerTalk', click: () => this.requestQuit() },
-    ]);
-    this.tray.setContextMenu(menu);
+    this.tray.setContextMenu(Menu.buildFromTemplate(this.buildAppMenu()));
     this.tray.on('click', () => {
       // 左键点击托盘时若聊天窗口刚因失焦收起，不立刻又弹出来。
       if (Date.now() - this.lastBlurHideAt < 350) return;
       this.toggleChat();
     });
+  }
+
+  /** 托盘与悬浮图标右键菜单共用同一份模板。 */
+  buildAppMenu() {
+    return appMenuTemplate({
+      open: () => this.showChat(),
+      newConversation: () => {
+        Promise.resolve(this.state.newConversation()).then(() => {
+          this.state.emit();
+          this.showChat();
+        });
+      },
+      openSettings: () => this.openSettings(),
+      quit: () => this.requestQuit(),
+    });
+  }
+
+  /**
+   * 在悬浮图标上弹出右键菜单。
+   * 图标窗口默认 focusable: false（不抢焦点），而原生菜单需要可聚焦的宿主窗口，
+   * 因此弹出期间临时打开可聚焦，菜单关闭后恢复。
+   */
+  popupIconMenu(payload) {
+    if (!this.iconWindow || this.iconWindow.isDestroyed()) return;
+    const bounds = this.iconWindow.getBounds();
+    const options = {
+      window: this.iconWindow,
+      callback: () => {
+        if (this.iconWindow && !this.iconWindow.isDestroyed()) {
+          try { this.iconWindow.setFocusable(false); } catch { /* 忽略 */ }
+        }
+        // 菜单里选了「打开 / 新建对话」时，把焦点交还给聊天窗口，避免它失焦后被收起。
+        if (this.chatWindow && !this.chatWindow.isDestroyed() && this.chatWindow.isVisible()) {
+          try { this.chatWindow.focus(); } catch { /* 忽略 */ }
+        }
+      },
+    };
+    const x = Number(payload?.x);
+    const y = Number(payload?.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      options.x = Math.round(x - bounds.x);
+      options.y = Math.round(y - bounds.y);
+    }
+    try { this.iconWindow.setFocusable(true); } catch { /* 忽略 */ }
+    Menu.buildFromTemplate(this.buildAppMenu()).popup(options);
   }
 
   /** 由 main.js 注入退出流程（先落盘再真正退出）。 */
@@ -181,10 +211,14 @@ class WindowCoordinator {
   showChat() {
     if (!this.chatWindow) return;
     this.positionChat();
+    // 从托盘 / 悬浮图标右键菜单打开时，菜单关闭会让焦点短暂回到宿主窗口，
+    // 聊天窗口随即失焦并被 blur 逻辑收起。这里给一个很短的保护期，避免「闪一下就没了」。
+    this.suppressBlur += 1;
     this.chatWindow.show();
     this.chatWindow.focus();
     this.state.focusRequest += 1;
     this.state.emit();
+    setTimeout(() => { this.suppressBlur = Math.max(0, this.suppressBlur - 1); }, 450);
   }
 
   hideChat() {
@@ -497,10 +531,12 @@ class WindowCoordinator {
       this.iconDrag = {
         startCursor: cursor,
         startVisual: WP.visualIconRect(this.iconWindow.getBounds()),
+        moved: false,
       };
     });
     ipcMain.on('icon:dragMove', () => {
       if (!this.iconDrag || !this.iconWindow) return;
+      this.iconDrag.moved = true;
       const cursor = screen.getCursorScreenPoint();
       const displays = screen.getAllDisplays();
       const display = displays.find((item) => {
@@ -525,9 +561,21 @@ class WindowCoordinator {
       this.positionChat();
     });
     ipcMain.on('icon:click', () => {
-      if (this.iconDrag) return;
+      // 图标解锁时渲染层按下就会先发 dragStart；没拖动就松手时它发的是 click。
+      // 旧实现这里直接 return，导致单击被吞掉，而且 iconDrag 永远不清除，之后所有单击都失效。
+      if (this.iconDrag) {
+        const moved = this.iconDrag.moved;
+        this.iconDrag = null;
+        // 真的拖动过却还收到 click：按拖动收尾处理，不再切换聊天窗口。
+        if (moved) {
+          this.saveIconPosition();
+          this.positionChat();
+          return;
+        }
+      }
       this.toggleChat();
     });
+    ipcMain.on('icon:contextMenu', (_event, payload) => this.popupIconMenu(payload));
 
     ipcMain.on('chat:resizeStart', (_event, payload) => this.beginChatResize(payload?.edges));
     ipcMain.on('chat:resizeMove', (_event, payload) => this.moveChatResize(payload?.delta));

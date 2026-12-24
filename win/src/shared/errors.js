@@ -5,7 +5,11 @@
  * code 仅用于程序判断，message 直接展示给用户。
  */
 const CHAT_ERROR_MESSAGES = {
-  invalidURL: '服务地址必须是有效的 HTTPS 地址（本机 localhost / 127.0.0.1 允许 HTTP），且不能包含账号、查询参数或片段。',
+  invalidURL: '服务地址无法解析，请填写形如 https://host/v1 的完整地址。',
+  urlWhitespace: '服务地址中包含空格或不可见字符，请删除后重试。',
+  urlQuery: '服务地址不能包含查询参数（?）或片段（#），密钥请填在 API Key 一栏。',
+  urlScheme: '服务地址必须以 http:// 或 https:// 开头。',
+  urlCredentials: '服务地址不能包含账号或密码（user:pass@），请只保留主机与路径。',
   inputTooLong: '当前输入超过 24,000 字符的上下文限制，请缩短内容后重试。',
   unauthorized: 'API Key 无效或已过期，请在设置中检查。',
   forbidden: '账号没有该模型的访问权限，请检查模型开通状态。',
@@ -49,6 +53,7 @@ class CancelledError extends Error {
 const SETTINGS_ERRORS = {
   emptyModel: '显示名称和 model ID 不能为空。',
   emptyProviderName: '服务商名称不能为空。',
+  insecureURL: '该地址是远程明文 HTTP：API Key 与对话内容将以明文传输。确认风险后才能继续。',
   invalidPrompt: '标题、触发词（不含空格）和提示内容均不能为空。',
   modelNotFound: '模型不存在或已被删除。',
   modelBusy: '该模型正在回答中，请先停止生成再删除。',

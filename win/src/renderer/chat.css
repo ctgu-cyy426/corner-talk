@@ -666,3 +666,7 @@ body.resizing .app { pointer-events: none; }
 /* 联网开关不可用（服务商不支持 / 该模型被拒绝过）：保留按钮但明确标出 */
 .think-pill.off { opacity: 0.6; border-style: dashed; }
 .think-pill.off span { text-decoration: line-through; }
+
+/* 发送确认里的明文 HTTP 风险提示 */
+.sheet-text.warn { color: #c2622b; }
+[data-scheme="dark"] .sheet-text.warn { color: #f0a56a; }
