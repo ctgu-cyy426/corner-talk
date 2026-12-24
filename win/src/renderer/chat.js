@@ -822,6 +822,7 @@
     openModal(`<div class="sheet">
       <h3 class="sheet-title">将对话发送给${esc(provider.name)}？</h3>
       <p class="sheet-text">服务地址：${esc(provider.baseURL)}\n\n本次输入和最近的完整对话将发送给该服务商。API 按账号额度计费，与网页版会员独立。聊天记录保存在本机，未加密。</p>
+      ${provider.insecure ? '<p class="sheet-text warn">该地址是远程明文 HTTP：API Key 与对话内容将以明文传输，可能被同一网络中的其他人截获。</p>' : ''}
       <div class="sheet-actions">
         <button class="plain-btn" id="consentCancel">取消</button>
         <span class="spacer"></span>

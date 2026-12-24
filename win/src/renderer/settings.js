@@ -42,13 +42,60 @@
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').slice(0, length);
   }
 
+  /** 与主进程 ChatClient.normalizeBase 保持一致：去掉零宽字符、全角冒号斜杠与首尾空白。 */
+  function normalizeURLInput(base) {
+    return String(base ?? '')
+      .replace(/[\u200B-\u200F\u2028\u2029\uFEFF\u00A0]/g, '')
+      .replace(/：/g, ':')
+      .replace(/／/g, '/')
+      .trim();
+  }
+
   function isLocalURL(base) {
     try {
-      const host = new URL(String(base).trim()).hostname.toLowerCase();
+      const host = new URL(normalizeURLInput(base)).hostname.toLowerCase();
       return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
     } catch {
       return false;
     }
+  }
+
+  /** 远程明文 HTTP：密钥与对话内容会以明文传输，需要用户明确确认。 */
+  function isInsecureURL(base) {
+    try {
+      const url = new URL(normalizeURLInput(base));
+      return url.protocol.toLowerCase() === 'http:' && !isLocalURL(base);
+    } catch {
+      return false;
+    }
+  }
+
+  const INSECURE_NOTICE = '该地址是远程明文 HTTP：API Key 与对话内容会以明文传输，可能被同一网络中的其他人截获。仅在自建或可信内网服务时继续。';
+  const insecureApproved = new Set();
+
+  /** 明文 HTTP 确认弹窗；同一地址只问一次。返回 Promise<boolean>。 */
+  function confirmInsecure(baseURL) {
+    const base = normalizeURLInput(baseURL);
+    if (!isInsecureURL(base) || insecureApproved.has(base)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+      openModal(`<div class="sheet">
+        <h3 class="sheet-title">该地址使用明文 HTTP</h3>
+        <p class="sheet-text">${esc(base)}</p>
+        <p class="sheet-text">${INSECURE_NOTICE}</p>
+        <div class="modal-actions">
+          <button class="plain-btn" id="ikCancel">取消</button><span class="spacer"></span>
+          <button class="primary-btn" id="ikOk">我已知晓，继续</button>
+        </div>
+      </div>`, { onClose: () => done(false) });
+      $('ikCancel').addEventListener('click', () => closeModal());
+      $('ikOk').addEventListener('click', () => {
+        insecureApproved.add(base);
+        closeModal();
+        done(true);
+      });
+    });
   }
 
   // ================= 导航 =================
@@ -149,7 +196,10 @@
   }
 
   // ================= 弹窗 =================
+  let modalOnClose = null;
+
   function openModal(html, options = {}) {
+    modalOnClose = typeof options.onClose === 'function' ? options.onClose : null;
     $('modalLayer').innerHTML = `<div class="backdrop">${html}</div>`;
     const backdrop = $('modalLayer').querySelector('.backdrop');
     backdrop.addEventListener('pointerdown', (event) => {
@@ -159,7 +209,12 @@
   }
 
   function closeModal() {
+    const callback = modalOnClose;
+    modalOnClose = null;
     $('modalLayer').innerHTML = '';
+    if (callback) {
+      try { callback(); } catch { /* 关闭回调失败不影响界面 */ }
+    }
   }
 
   // 遮挡层不影响主页面快捷键：Esc 关闭弹窗
@@ -263,9 +318,10 @@
           <input class="field" id="pvName" type="text" placeholder="服务商名称" value="${esc(editor.name)}" />
         </div>
         <div class="field-group">
-          <label class="field-label" for="pvURL">Base URL（公网需 HTTPS，本机 localhost / 127.0.0.1 允许 HTTP）</label>
-          <input class="field" id="pvURL" type="text" placeholder="https://… 或 http://localhost:11434/v1" value="${esc(editor.baseURL)}" spellcheck="false" />
-          <div class="hint">保留服务路径，不需要添加 /chat/completions。</div>
+          <label class="field-label" for="pvURL">Base URL（推荐 HTTPS；本机与内网可用 HTTP，远程明文 HTTP 需确认风险）</label>
+          <input class="field" id="pvURL" type="text" placeholder="https://…/v1 或 http://localhost:11434/v1" value="${esc(editor.baseURL)}" spellcheck="false" />
+          <div class="hint">保留服务路径，不需要添加 /chat/completions；地址中的空格与全角符号会自动清理。</div>
+          <div class="hint warn hidden" id="pvInsecureHint">${INSECURE_NOTICE}</div>
         </div>
         <div class="field-group">
           <div class="key-head">
@@ -294,11 +350,11 @@
         ${!builtIn && providersTab.inUse ? '<div class="hint">该服务商已被模型或历史记录引用，仅支持停用。</div>' : ''}
         ${providersTab.result ? `<div class="editor-result">${esc(providersTab.result)}</div>` : ''}
       </div>
-      <p class="tab-foot">聊天记录以明文保存在本机用户数据目录。公网服务商首次发送及地址变化后会征求同意；本机 localhost 地址支持 HTTP 与免密钥。<button class="link-inline" id="btnOpenData">打开数据目录</button></p>
+      <p class="tab-foot">聊天记录以明文保存在本机用户数据目录。公网服务商首次发送及地址变化后会征求同意；本机 localhost 地址支持 HTTP 与免密钥，远程明文 HTTP 需单独确认风险。<button class="link-inline" id="btnOpenData">打开数据目录</button></p>
     </div>`;
 
     $('pvName').addEventListener('input', (event) => { editor.name = event.target.value; });
-    $('pvURL').addEventListener('input', (event) => { editor.baseURL = event.target.value; });
+    $('pvURL').addEventListener('input', (event) => { editor.baseURL = event.target.value; syncInsecureHint(); });
     $('pvKey').addEventListener('input', (event) => { providersTab.key = event.target.value; });
     $('pvEnabled').addEventListener('change', (event) => { editor.enabled = event.target.checked; });
     const testSelect = $('pvTestModel');
@@ -313,6 +369,14 @@
     main.querySelectorAll('[data-provider-id]').forEach((chip) => {
       chip.addEventListener('click', () => selectProvider(chip.dataset.providerId));
     });
+    syncInsecureHint();
+  }
+
+  /** 地址变成远程明文 HTTP 时给出常驻警告（不重新渲染整页，避免输入丢焦点）。 */
+  function syncInsecureHint() {
+    const hint = $('pvInsecureHint');
+    if (!hint) return;
+    hint.classList.toggle('hidden', !isInsecureURL(providersTab.editor?.baseURL));
   }
 
   function refreshEditorFromState() {
@@ -322,10 +386,15 @@
 
   async function saveProvider() {
     if (providersTab.saving || providersTab.testing) return;
+    if (!(await confirmInsecure(providersTab.editor?.baseURL))) {
+      providersTab.result = '已取消：该地址是远程明文 HTTP，需要确认风险后才能保存。';
+      forceRender();
+      return;
+    }
     providersTab.saving = true;
     forceRender();
     const result = await invoke('settings:saveProvider', {
-      provider: providersTab.editor, key: providersTab.key, removeKey: false,
+      provider: providersTab.editor, key: providersTab.key, removeKey: false, allowInsecure: true,
     });
     providersTab.saving = false;
     if (result.ok) {
@@ -392,8 +461,9 @@
     });
   }
 
-  function confirmTestConnection() {
+  async function confirmTestConnection() {
     const editor = providersTab.editor;
+    if (!(await confirmInsecure(editor.baseURL))) return;
     const local = isLocalURL(editor.baseURL);
     openModal(`<div class="sheet">
       <h3 class="sheet-title">确认测试连接？</h3>
@@ -415,7 +485,7 @@
     providersTab.result = `正在连接 ${providersTab.editor.name}…`;
     forceRender();
     const result = await invoke('settings:testConnection', {
-      provider: providersTab.editor, model, pendingKey: providersTab.key,
+      provider: providersTab.editor, model, pendingKey: providersTab.key, allowInsecure: true,
     });
     if (result.ok) providersTab.result = `连接成功 · 响应耗时 ${result.data} ms（模型：${model.modelID}）`;
     else providersTab.result = `连接失败：${result.error || '未知错误'}`;
@@ -447,10 +517,15 @@
   async function runDetectModels() {
     if (providersTab.saving || providersTab.testing || providersTab.detecting) return;
     const provider = { ...providersTab.editor };
+    if (!(await confirmInsecure(provider.baseURL))) {
+      providersTab.result = '已取消：该地址是远程明文 HTTP，需要确认风险后才能检测模型。';
+      forceRender();
+      return;
+    }
     providersTab.detecting = true;
     providersTab.result = '正在检测可用模型…';
     forceRender();
-    const result = await invoke('settings:listModels', { provider, pendingKey: providersTab.key });
+    const result = await invoke('settings:listModels', { provider, pendingKey: providersTab.key, allowInsecure: true });
     providersTab.detecting = false;
     if (result.ok) {
       const models = Array.isArray(result.data) ? result.data : [];
@@ -517,13 +592,17 @@
     const draft = { name: '', baseURL: 'https://', key: '' };
     openModal(`<div class="sheet">
       <h3 class="sheet-title">添加自定义服务商</h3>
-      <p class="sheet-text" style="margin-bottom:12px">兼容 OpenAI Chat Completions 协议，本机 Ollama / LM Studio 允许 HTTP。</p>
+      <p class="sheet-text" style="margin-bottom:12px">兼容 OpenAI Chat Completions 协议；本机 Ollama / LM Studio 与内网自建服务可用 HTTP（远程明文 HTTP 需确认风险）。</p>
       <div class="quick-fill">
         <button class="ghost-btn" id="npOllama">填 Ollama 本机</button>
         <button class="ghost-btn" id="npLmStudio">填 LM Studio 本机</button>
       </div>
       <div class="field-group"><input class="field" id="npName" type="text" placeholder="服务商名称（如 OpenRouter / Ollama）" /></div>
       <div class="field-group"><input class="field" id="npURL" type="text" placeholder="Base URL（如 https://…/v1 或 http://localhost:11434/v1）" spellcheck="false" /></div>
+      <div class="insecure-box hidden" id="npInsecureBox">
+        <p class="sheet-text">${INSECURE_NOTICE}</p>
+        <label class="check-row"><span>我已知晓风险，仍要使用该地址</span><input type="checkbox" class="switch" id="npInsecureAck" /></label>
+      </div>
       <div class="field-group"><input class="field" id="npKey" type="password" placeholder="API Key（本机模型可留空）" autocomplete="off" /></div>
       <div class="error-line hidden" id="npError"></div>
       <div class="modal-actions">
@@ -535,20 +614,46 @@
     const urlInput = $('npURL');
     const keyInput = $('npKey');
     urlInput.value = draft.baseURL;
+    const ackBox = $('npInsecureAck');
+    const insecureBox = $('npInsecureBox');
+    const addButton = $('npAdd');
+    // 弹窗内不能再套弹窗（会顶掉当前表单），所以这里用内联警告 + 勾选确认。
+    const syncInsecure = () => {
+      const base = normalizeURLInput(urlInput.value);
+      const insecure = isInsecureURL(base);
+      insecureBox.classList.toggle('hidden', !insecure);
+      if (!insecure) ackBox.checked = false;
+      addButton.disabled = insecure && !ackBox.checked;
+      // 在这里确认过就记住，之后在编辑区「检测模型 / 测试连接 / 保存」不再重复追问。
+      if (insecure && ackBox.checked) insecureApproved.add(base);
+      else insecureApproved.delete(base);
+    };
     nameInput.addEventListener('input', () => { draft.name = nameInput.value; });
-    urlInput.addEventListener('input', () => { draft.baseURL = urlInput.value; });
+    urlInput.addEventListener('input', () => { draft.baseURL = urlInput.value; syncInsecure(); });
     keyInput.addEventListener('input', () => { draft.key = keyInput.value; });
-    $('npOllama').addEventListener('click', () => { nameInput.value = 'Ollama 本机'; urlInput.value = 'http://localhost:11434/v1'; draft.name = nameInput.value; draft.baseURL = urlInput.value; });
-    $('npLmStudio').addEventListener('click', () => { nameInput.value = 'LM Studio'; urlInput.value = 'http://localhost:1234/v1'; draft.name = nameInput.value; draft.baseURL = urlInput.value; });
+    ackBox.addEventListener('change', syncInsecure);
+    $('npOllama').addEventListener('click', () => { nameInput.value = 'Ollama 本机'; urlInput.value = 'http://localhost:11434/v1'; draft.name = nameInput.value; draft.baseURL = urlInput.value; syncInsecure(); });
+    $('npLmStudio').addEventListener('click', () => { nameInput.value = 'LM Studio'; urlInput.value = 'http://localhost:1234/v1'; draft.name = nameInput.value; draft.baseURL = urlInput.value; syncInsecure(); });
+    syncInsecure();
     let saving = false;
     $('npAdd').addEventListener('click', async () => {
       if (saving) return;
+      const insecure = isInsecureURL(urlInput.value);
+      if (insecure && !ackBox.checked) {
+        const line = $('npError');
+        if (line) {
+          line.textContent = '该地址是远程明文 HTTP，请先勾选「我已知晓风险」再添加。';
+          line.classList.remove('hidden');
+        }
+        return;
+      }
       saving = true;
-      const addButton = $('npAdd');
       addButton.disabled = true;
       const id = `custom-${randomHex(8)}`;
-      const record = { id, kind: 'custom', name: draft.name, baseURL: draft.baseURL, enabled: true };
-      const result = await invoke('settings:saveProvider', { provider: record, key: draft.key, removeKey: false });
+      const record = { id, kind: 'custom', name: draft.name, baseURL: normalizeURLInput(draft.baseURL), enabled: true };
+      const result = await invoke('settings:saveProvider', {
+        provider: record, key: draft.key, removeKey: false, allowInsecure: true,
+      });
       saving = false;
       if (result.ok) {
         closeModal();

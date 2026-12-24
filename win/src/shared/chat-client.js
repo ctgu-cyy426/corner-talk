@@ -23,30 +23,57 @@ class ChatClient {
   }
 
   static isLocalEndpoint(base) {
-    let url;
-    try {
-      url = new URL(String(base || '').trim());
-    } catch {
-      return false;
-    }
-    return ChatClient.isLocalHost(url.hostname);
+    const info = ChatClient.inspectBase(base);
+    return Boolean(info.ok && info.local);
   }
 
-  static resourceEndpoint(base, tail) {
-    const raw = String(base ?? '').trim();
-    if (!raw || raw.includes('?') || raw.includes('#')) throw new ChatError('invalidURL');
+  /**
+   * 清理粘贴时常见的脏字符：首尾空白、零宽/不换行空格、全角冒号与斜杠。
+   * 只做「不可能合法」的字符清理，不猜协议、不补路径，避免把错误地址悄悄改对。
+   */
+  static normalizeBase(base) {
+    return String(base ?? '')
+      .replace(/[\u200B-\u200F\u2028\u2029\uFEFF\u00A0]/g, '')
+      .replace(/：/g, ':')
+      .replace(/／/g, '/')
+      .trim();
+  }
+
+  /**
+   * 校验并解析 Base URL，返回 { ok, code?, url?, raw?, local?, insecure? }。
+   * 远程明文 HTTP 现在是允许的（自建 / 内网 OpenAI 兼容服务很常见），
+   * 但它意味着密钥与对话内容以明文传输，必须由调用方先征得用户明确同意（见 isInsecureEndpoint）。
+   */
+  static inspectBase(base) {
+    const raw = ChatClient.normalizeBase(base);
+    if (!raw) return { ok: false, code: 'invalidURL' };
+    if (/\s/.test(raw)) return { ok: false, code: 'urlWhitespace' };
+    if (raw.includes('?') || raw.includes('#')) return { ok: false, code: 'urlQuery' };
     let url;
     try {
       url = new URL(raw);
     } catch {
-      throw new ChatError('invalidURL');
+      return { ok: false, code: 'invalidURL' };
     }
     const scheme = url.protocol.toLowerCase();
-    const host = url.hostname;
-    if (!host || !(scheme === 'https:' || (scheme === 'http:' && ChatClient.isLocalHost(host)))) {
-      throw new ChatError('invalidURL');
-    }
-    if (url.username || url.password || url.search || url.hash) throw new ChatError('invalidURL');
+    if (scheme !== 'https:' && scheme !== 'http:') return { ok: false, code: 'urlScheme' };
+    if (!url.hostname) return { ok: false, code: 'invalidURL' };
+    if (url.username || url.password) return { ok: false, code: 'urlCredentials' };
+    if (url.search || url.hash) return { ok: false, code: 'urlQuery' };
+    const local = ChatClient.isLocalHost(url.hostname);
+    return { ok: true, url, raw, local, insecure: scheme === 'http:' && !local };
+  }
+
+  /** 该地址是否为「远程明文 HTTP」：需要用户明确确认后才能保存 / 测试 / 检测 / 发送。 */
+  static isInsecureEndpoint(base) {
+    const info = ChatClient.inspectBase(base);
+    return Boolean(info.ok && info.insecure);
+  }
+
+  static resourceEndpoint(base, tail) {
+    const info = ChatClient.inspectBase(base);
+    if (!info.ok) throw new ChatError(info.code);
+    const url = info.url;
     const cleaned = url.pathname.replace(/^\/+|\/+$/g, '');
     url.pathname = `/${cleaned ? `${cleaned}/` : ''}${tail}`;
     url.search = '';

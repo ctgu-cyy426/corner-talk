@@ -841,15 +841,30 @@ class AppState {
     return this.isGenerating && this.liveMessage?.modelID === id;
   }
 
-  async saveProvider(provider, key, removeKey = false) {
+  /**
+   * 远程明文 HTTP（自建 / 内网 OpenAI 兼容服务）意味着 API Key 与对话内容以明文传输。
+   * 规则：新增或改地址时必须由界面明确告知风险并取得同意（allowInsecure）；
+   * 已经按该地址保存过的服务商视为已同意（否则「检测模型 / 测试连接」会被反复拦下）。
+   */
+  assertSecureEndpoint(provider, allowInsecure = false) {
+    const baseURL = ChatClient.normalizeBase(provider?.baseURL);
+    if (!ChatClient.isInsecureEndpoint(baseURL)) return;
+    if (allowInsecure === true) return;
+    const saved = this.providers.find((item) => item.id === provider?.id);
+    if (saved && ChatClient.normalizeBase(saved.baseURL) === baseURL) return;
+    throw new SettingsError('insecureURL');
+  }
+
+  async saveProvider(provider, key, removeKey = false, options = {}) {
     if (this.providerBusy(provider.id)) return;
     const clean = {
       ...provider,
       name: String(provider.name ?? '').trim(),
-      baseURL: String(provider.baseURL ?? '').trim(),
+      baseURL: ChatClient.normalizeBase(provider.baseURL),
     };
     if (!clean.name) throw new SettingsError('emptyProviderName');
     ChatClient.endpoint(clean.baseURL);
+    this.assertSecureEndpoint(clean, options.allowInsecure);
     const reference = keyReference(clean);
     if (removeKey) await this.secrets.remove(reference);
     else if (String(key ?? '').trim()) await this.secrets.save(String(key).trim(), reference);
@@ -921,23 +936,27 @@ class AppState {
     return removed;
   }
 
-  async testConnection(provider, model, pendingKey) {
+  async testConnection(provider, model, pendingKey, options = {}) {
+    const clean = { ...provider, baseURL: ChatClient.normalizeBase(provider.baseURL) };
+    ChatClient.endpoint(clean.baseURL);
+    this.assertSecureEndpoint(clean, options.allowInsecure);
     const trimmed = String(pendingKey ?? '').trim();
-    const saved = await this.secrets.read(keyReference(provider));
+    const saved = await this.secrets.read(keyReference(clean));
     const key = trimmed || saved;
-    const isLocal = ChatClient.isLocalEndpoint(provider.baseURL);
-    if (!isLocal && (!key || !key.length)) throw new SettingsError('missingKey', provider.name);
-    return this.client.testConnection(provider, model, key);
+    const isLocal = ChatClient.isLocalEndpoint(clean.baseURL);
+    if (!isLocal && (!key || !key.length)) throw new SettingsError('missingKey', clean.name);
+    return this.client.testConnection(clean, model, key);
   }
 
   /** 检测服务商可用模型（优先用输入框里尚未保存的 key，其次读已加密保存的 key）。 */
-  async listProviderModels(provider, pendingKey) {
+  async listProviderModels(provider, pendingKey, options = {}) {
     const clean = {
       ...provider,
       name: String(provider.name ?? '').trim(),
-      baseURL: String(provider.baseURL ?? '').trim(),
+      baseURL: ChatClient.normalizeBase(provider.baseURL),
     };
     ChatClient.modelsEndpoint(clean.baseURL);
+    this.assertSecureEndpoint(clean, options.allowInsecure);
     let key = String(pendingKey ?? '').trim();
     if (!key) {
       try { key = await this.secrets.read(keyReference(clean)); } catch { key = null; }
@@ -1137,13 +1156,17 @@ class AppState {
 
   async confirmSending(provider) {
     if (ChatClient.isLocalEndpoint(provider.baseURL)) return true;
-    const consentID = `${provider.id}|${provider.baseURL}`;
+    const insecure = ChatClient.isInsecureEndpoint(provider.baseURL);
+    // 明文 HTTP 的同意记录与普通公网地址分开，避免一次同意顺带覆盖到明文传输。
+    const consentID = `${provider.id}|${provider.baseURL}${insecure ? '|insecure' : ''}`;
     const approved = this.prefs.get('approvedEndpoints', []);
     if (Array.isArray(approved) && approved.includes(consentID)) return true;
     if (!this.askUI) return true;
     const question = {
       kind: NOTICE_PROVIDER_CONSENT,
-      provider: { id: provider.id, name: provider.name, baseURL: provider.baseURL },
+      provider: {
+        id: provider.id, name: provider.name, baseURL: provider.baseURL, insecure,
+      },
     };
     let agreed = false;
     try {

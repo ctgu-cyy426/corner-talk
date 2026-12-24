@@ -85,7 +85,9 @@ function createCommandHandler(state, deps) {
     },
 
     // ---- 设置 ----
-    'settings:saveProvider': async ({ provider, key, removeKey }) => { await state.saveProvider(provider, key ?? '', Boolean(removeKey)); },
+    'settings:saveProvider': async ({ provider, key, removeKey, allowInsecure }) => {
+      await state.saveProvider(provider, key ?? '', Boolean(removeKey), { allowInsecure: Boolean(allowInsecure) });
+    },
     'settings:deleteProvider': async ({ id }) => state.deleteProvider(id),
     'settings:providerInUse': async ({ id }) => state.providerInUse(id),
     'settings:hasProviderKey': async ({ providerID }) => {
@@ -93,8 +95,12 @@ function createCommandHandler(state, deps) {
       if (!provider) return false;
       return state.hasProviderKey(provider);
     },
-    'settings:testConnection': async ({ provider, model, pendingKey }) => state.testConnection(provider, model, pendingKey ?? ''),
-    'settings:listModels': async ({ provider, pendingKey }) => state.listProviderModels(provider, pendingKey ?? ''),
+    'settings:testConnection': async ({ provider, model, pendingKey, allowInsecure }) => state.testConnection(
+      provider, model, pendingKey ?? '', { allowInsecure: Boolean(allowInsecure) },
+    ),
+    'settings:listModels': async ({ provider, pendingKey, allowInsecure }) => state.listProviderModels(
+      provider, pendingKey ?? '', { allowInsecure: Boolean(allowInsecure) },
+    ),
     'settings:saveModel': async ({ model }) => { await state.saveModel(model); },
     'settings:deleteModel': async ({ id }) => state.deleteModel(id),
     'settings:setProviderEnabled': async ({ id, enabled }) => { await state.setProviderEnabled(id, Boolean(enabled)); },

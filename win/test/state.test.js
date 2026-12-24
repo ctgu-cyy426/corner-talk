@@ -9,6 +9,7 @@ const { AppState } = require('../src/main/state');
 const { ChatStore } = require('../src/main/store');
 const { Prefs } = require('../src/main/prefs');
 const { ChatError, CancelledError, SettingsError } = require('../src/shared/errors');
+const { ChatClient } = require('../src/shared/chat-client');
 
 const defaultStream = async function* defaultStream(spec, { signal } = {}) {
   void spec; void signal;
@@ -493,8 +494,13 @@ test('设置校验：服务商地址、模型空值、重复触发词、测试�
     await state.load();
     await assert.rejects(state.saveProvider({ id: 'bad', kind: 'custom', name: '', baseURL: 'https://example.com' }, ''),
       (error) => error instanceof SettingsError && error.code === 'emptyProviderName');
+    // 远程明文 HTTP 现在可解析，但必须先由界面取得用户同意
     await assert.rejects(state.saveProvider({ id: 'bad', kind: 'custom', name: 'Bad', baseURL: 'http://example.com' }, ''),
-      (error) => error instanceof ChatError && error.code === 'invalidURL');
+      (error) => error instanceof SettingsError && error.code === 'insecureURL');
+    await assert.rejects(state.saveProvider({ id: 'bad', kind: 'custom', name: 'Bad', baseURL: 'http://example.com' }, '', false, { allowInsecure: false }),
+      (error) => error instanceof SettingsError && error.code === 'insecureURL');
+    await assert.rejects(state.saveProvider({ id: 'bad', kind: 'custom', name: 'Bad', baseURL: 'http://ai-m t/v1' }, '', false, { allowInsecure: true }),
+      (error) => error instanceof ChatError && error.code === 'urlWhitespace');
     await assert.rejects(state.saveModel({ id: 'x', providerID: 'deepseek', name: ' ', modelID: 'm' }),
       (error) => error instanceof SettingsError && error.code === 'emptyModel');
     await assert.rejects(state.saveModel({ id: 'x', providerID: 'deepseek', name: 'X', modelID: '' }),
@@ -555,7 +561,53 @@ test('检测可用模型：优先使用输入框 Key，其次读取已保存 Key
     await assert.rejects(state.listProviderModels(provider, ''),
       (error) => error instanceof SettingsError && error.code === 'missingKey');
     await assert.rejects(state.listProviderModels({ ...provider, baseURL: 'http://example.com/v1' }, 'sk'),
-      (error) => error instanceof ChatError && error.code === 'invalidURL');
+      (error) => error instanceof SettingsError && error.code === 'insecureURL');
+    await assert.deepEqual(
+      await state.listProviderModels({ ...provider, baseURL: 'http://example.com/v1' }, 'sk', { allowInsecure: true }),
+      ['deepseek-chat', 'deepseek-reasoner'],
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('远程明文 HTTP：未确认时保存/检测被拒，确认后可保存、检测并发送，同意记录带 insecure 标记', async () => {
+  const h = createHarness();
+  try {
+    const { state, calls, prefs } = h;
+    await state.load();
+
+    const remote = { id: 'custom-remote', kind: 'custom', name: '内网模型', baseURL: 'http://ai-m.internal:8000/v1', enabled: true };
+    await assert.rejects(state.saveProvider(remote, 'sk-remote'),
+      (error) => error instanceof SettingsError && error.code === 'insecureURL');
+    assert.equal(state.providers.some((item) => item.id === 'custom-remote'), false);
+
+    // 界面确认后带 allowInsecure 保存；地址里的脏字符会被清理
+    await state.saveProvider({ ...remote, baseURL: '  http：／／ai-m.internal:8000/v1  ' }, 'sk-remote', false, { allowInsecure: true });
+    const saved = state.providers.find((item) => item.id === 'custom-remote');
+    assert.equal(saved.baseURL, 'http://ai-m.internal:8000/v1');
+
+    // 已按该地址保存过 → 之后的检测 / 测试不再重复索要同意
+    assert.deepEqual(await state.listProviderModels(saved, ''), ['deepseek-chat', 'deepseek-reasoner']);
+    assert.equal(await state.testConnection(saved, state.models[0], ''), 5);
+
+    await state.saveModel({
+      id: 'remote-model', providerID: 'custom-remote', name: '内网模型', modelID: 'qwen-plus',
+      enabled: true, isDefault: false, supportsThinking: false, supportsVision: false,
+    });
+    await state.switchModel('remote-model', true);
+    state.setDraft('你好');
+    await state.send();
+    await finish(state);
+
+    assert.equal(state.messages.at(-1).status, 'complete');
+    assert.equal(calls.asked.at(-1).provider.insecure, true, '发送确认要带上明文标记');
+    assert.equal(calls.specs.at(-1).url, 'http://ai-m.internal:8000/v1/chat/completions');
+    assert.deepEqual(prefs.get('approvedEndpoints'), ['custom-remote|http://ai-m.internal:8000/v1|insecure']);
+
+    // 改成本机地址或 HTTPS 后不再需要确认
+    await state.saveProvider({ ...saved, baseURL: 'https://ai-m.internal/v1' }, '');
+    assert.equal(ChatClient.isInsecureEndpoint(state.providers.find((item) => item.id === 'custom-remote').baseURL), false);
   } finally {
     await h.cleanup();
   }

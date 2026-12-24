@@ -64,15 +64,37 @@ const collect = async (iterable) => {
   return events;
 };
 
-test('HTTPS 地址保留方舟路径、放行本机 HTTP 并拒绝敏感 URL', () => {
+test('地址拼接：保留路径、放行远程 HTTP（标记为明文）并按原因拒绝非法 URL', () => {
   assert.equal(ChatClient.endpoint('https://ark.cn-beijing.volces.com/api/v3/'),
     'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
   assert.equal(new URL(ChatClient.endpoint('https://api.deepseek.com')).pathname, '/chat/completions');
   assert.equal(ChatClient.endpoint('http://localhost:11434/v1'), 'http://localhost:11434/v1/chat/completions');
   assert.equal(ChatClient.endpoint('http://127.0.0.1:1234/v1'), 'http://127.0.0.1:1234/v1/chat/completions');
   assert.equal(ChatClient.isLocalEndpoint('http://[::1]:8080/v1'), true);
-  for (const url of ['http://example.com', 'https://user:secret@example.com', 'https://example.com?key=x', 'https://example.com/#fragment', '', 'ftp://example.com']) {
-    assert.throws(() => ChatClient.endpoint(url), (error) => error instanceof ChatError && error.code === 'invalidURL', url);
+
+  // 远程 OpenAI 兼容服务（自建 / 内网）允许明文 HTTP，但会被标记为 insecure，由上层先征得同意
+  assert.equal(ChatClient.endpoint('http://ai-m.internal:8000/v1'), 'http://ai-m.internal:8000/v1/chat/completions');
+  assert.equal(ChatClient.isInsecureEndpoint('http://ai-m.internal:8000/v1'), true);
+  assert.equal(ChatClient.isInsecureEndpoint('http://10.0.0.5:8000/v1'), true);
+  assert.equal(ChatClient.isInsecureEndpoint('https://api.deepseek.com'), false);
+  assert.equal(ChatClient.isInsecureEndpoint('http://localhost:11434/v1'), false);
+  assert.equal(ChatClient.isInsecureEndpoint('not a url'), false);
+
+  // 粘贴脏字符：零宽字符、全角冒号斜杠、首尾空白会被清理；真正的空格必须报错而不是被悄悄删掉
+  assert.equal(ChatClient.normalizeBase('  http\u200b://ai-m.internal/v1  '), 'http://ai-m.internal/v1');
+  assert.equal(ChatClient.endpoint('http：／／ai-m.internal/v1'), 'http://ai-m.internal/v1/chat/completions');
+  assert.throws(() => ChatClient.endpoint('http://ai-m t/v1'), (error) => error instanceof ChatError && error.code === 'urlWhitespace');
+
+  const cases = [
+    ['https://user:secret@example.com', 'urlCredentials'],
+    ['https://example.com?key=x', 'urlQuery'],
+    ['https://example.com/#fragment', 'urlQuery'],
+    ['', 'invalidURL'],
+    ['ai-m.internal/v1', 'invalidURL'],
+    ['ftp://example.com', 'urlScheme'],
+  ];
+  for (const [url, code] of cases) {
+    assert.throws(() => ChatClient.endpoint(url), (error) => error instanceof ChatError && error.code === code, url);
   }
 });
 
@@ -211,7 +233,8 @@ test('检测可用模型：/models 地址、鉴权头、解析与去重排序、
   assert.equal(ChatClient.modelsEndpoint('https://api.deepseek.com'), 'https://api.deepseek.com/models');
   assert.equal(ChatClient.modelsEndpoint('https://ark.cn-beijing.volces.com/api/v3/'), 'https://ark.cn-beijing.volces.com/api/v3/models');
   assert.equal(ChatClient.modelsEndpoint('http://127.0.0.1:1234/v1'), 'http://127.0.0.1:1234/v1/models');
-  assert.throws(() => ChatClient.modelsEndpoint('http://example.com/v1'), (error) => error instanceof ChatError && error.code === 'invalidURL');
+  assert.equal(ChatClient.modelsEndpoint('http://example.com/v1'), 'http://example.com/v1/models');
+  assert.throws(() => ChatClient.modelsEndpoint('http://example.com/v1?key=x'), (error) => error instanceof ChatError && error.code === 'urlQuery');
 
   const seen = [];
   const client = new ChatClient({
