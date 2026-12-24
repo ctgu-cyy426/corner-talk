@@ -57,6 +57,7 @@ contextBridge.exposeInMainWorld('cornerTalk', {
     dragStart: () => ipcRenderer.send('icon:dragStart'),
     dragMove: () => ipcRenderer.send('icon:dragMove'),
     dragEnd: () => ipcRenderer.send('icon:dragEnd'),
+    contextMenu: (x, y) => ipcRenderer.send('icon:contextMenu', { x, y }),
   },
   chat: {
     resizeStart: (edges) => ipcRenderer.send('chat:resizeStart', { edges }),

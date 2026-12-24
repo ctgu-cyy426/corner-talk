@@ -13,6 +13,8 @@
   let moved = false;
   let startX = 0;
   let startY = 0;
+  // 本次按下是否已经由 pointer 序列处理过（用于吞掉随后补发的 click，避免切换两次）。
+  let clickHandled = false;
 
   function render() {
     floating.classList.toggle('generating', Boolean(state.isGenerating));
@@ -40,6 +42,7 @@
     startY = event.screenY;
     moved = false;
     dragging = false;
+    clickHandled = false;
     try { floating.setPointerCapture(pointerId); } catch { /* 忽略 */ }
     if (!state.iconLocked) {
       dragging = true;
@@ -63,6 +66,7 @@
     if (pointerId === null || event.pointerId !== pointerId) return;
     try { floating.releasePointerCapture(pointerId); } catch { /* 忽略 */ }
     pointerId = null;
+    clickHandled = true; // 无论拖动还是点击，本次按下都已处理，忽略随后的 click 事件
     if (dragging) {
       dragging = false;
       render();
@@ -73,16 +77,32 @@
     }
   }
 
-  floating.addEventListener('pointerup', finish);
-  floating.addEventListener('pointercancel', (event) => {
+  function cancel(event) {
     if (pointerId === null || event.pointerId !== pointerId) return;
     pointerId = null;
+    clickHandled = true;
     if (dragging) {
       dragging = false;
       render();
       api.icon.dragEnd();
     }
+  }
+
+  // 指针捕获失败或鼠标在窗口外松开时，事件会落到别的元素上，所以在 window 上再兜一层。
+  floating.addEventListener('pointerup', finish);
+  window.addEventListener('pointerup', finish);
+  floating.addEventListener('pointercancel', cancel);
+  window.addEventListener('pointercancel', cancel);
+
+  // 兜底：万一 pointerup 丢失（个别环境下只补发 click），仍然能切换聊天窗口。
+  floating.addEventListener('click', (event) => {
+    if (event.button !== 0) return;
+    if (clickHandled) { clickHandled = false; return; }
+    api.icon.click();
   });
 
-  floating.addEventListener('contextmenu', (event) => event.preventDefault());
+  floating.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    api.icon.contextMenu(event.screenX, event.screenY);
+  });
 })();
